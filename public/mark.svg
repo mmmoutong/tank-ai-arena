@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+<rect width="40" height="40" rx="11" fill="#b2fa62"/>
+<g transform="rotate(-36 20 20)" fill="#0b151d">
+<rect x="6" y="10" width="23" height="5" rx="2"/><rect x="6" y="25" width="23" height="5" rx="2"/>
+<rect x="9" y="14" width="17" height="12"/><rect x="18" y="18" width="17" height="4" rx="1"/>
+<circle cx="18" cy="20" r="5" stroke="#b2fa62" stroke-width="1.6"/></g></svg>

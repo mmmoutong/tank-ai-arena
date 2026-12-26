@@ -1,0 +1,20 @@
+{
+  "name": "tank-ai-arena",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 42760 --strictPort",
+    "build": "vite build",
+    "test": "node --test",
+    "start": "node serve.mjs",
+    "bench": "node bench.mjs"
+  },
+  "dependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "^0.32.0",
+    "idb": "^8.0.4",
+    "lucide": "^1.96.0",
+    "quickjs-emscripten-core": "^0.32.0",
+    "vite": "^8.4.6"
+  }
+}

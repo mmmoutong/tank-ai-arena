@@ -1,0 +1,199 @@
+import variant from '@jitl/quickjs-singlefile-cjs-release-sync'
+import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core'
+import { RULES, createGame, snapshot, step } from './engine.js'
+let loaded
+export const loadVM = () => (loaded ??= newQuickJSWASMModuleFromVariant(variant))
+export const VERSION = 1
+
+// The only values crossing from a contestant into the host are primitives.
+// Cache the adapter before evaluating contestant code, in a separate scope.
+const adapter = `(function(){
+  const parse=JSON.parse, int=Number.isInteger, floor=Math.floor, mul=Math.imul
+  const err=e=>{try{return (''+e).slice(0,200)}catch{return "策略异常"}}
+  return (bot,config)=>{
+    let state=parse(config),seed=state.seed^state.id*99991
+    Math.random=()=>{seed=(mul(seed,1664525)+1013904223)>>>0;return seed/4294967296}
+    try{if(typeof bot.update!=="function")return "缺少 update 函数"
+      if(bot.init)bot.init(state)
+    }catch(e){return err(e)}
+    const id=state.id
+    return (data,cd,ammo)=>{
+      try{
+        if(cd===-1){if(bot.onEnd)bot.onEnd(parse(data));return 4}
+        const s=parse(data)
+        s.me=s.tanks.find(t=>t.id===id)
+        s.me.cooldown=cd;s.me.ammo=ammo
+        const {move,turn,fire}=bot.update(s)
+        if(!int(move)||move< -1||move>1||!int(turn)||turn< -1||turn>1||typeof fire!=="boolean")
+          return "指令格式错误，需要 move、turn 和 fire"
+        return move+1+(turn+1)*3+(fire?9:0)
+      }catch(e){return err(e)}
+    }
+  }
+})()`
+export class Bot {
+  constructor(mod, source, config) {
+    this.vm = mod.newContext()
+    const vm = this.vm
+    vm.runtime.setMemoryLimit(8 * 1024 * 1024)
+    vm.runtime.setMaxStackSize(256 * 1024)
+    vm.runtime.setInterruptHandler(() => --this.budget <= 0)
+    this.budget = 100
+    try {
+      if (typeof source !== 'string' || source.length > 100000)
+        throw Error('策略文件请控制在 10 万字符以内')
+      const factory = this.take(vm.evalCode(adapter))
+      try {
+        // Seed top-level randomness too. No host objects are installed in this VM.
+        const seed = (config.seed ^ (config.id * 99991)) >>> 0
+        const code =
+          'delete globalThis.Date; delete globalThis.SharedArrayBuffer; Math.random=(()=>{let s=' +
+          seed +
+          ';return ()=>{s=(Math.imul(s,1664525)+1013904223)>>>0;return s/4294967296}})();' +
+          '(()=>{"use strict";\n' +
+          source +
+          '\n;return {init:typeof init==="function"?init:null,update:typeof update==="function"?update:null,onEnd:typeof onEnd==="function"?onEnd:null}})()'
+        const bot = this.take(vm.evalCode(code, 'strategy.js'))
+        const info = vm.newString(JSON.stringify(config))
+        try {
+          const handle = this.take(vm.callFunction(factory, vm.undefined, bot, info))
+          if (vm.typeof(handle) !== 'function') {
+            const msg = vm.getString(handle)
+            handle.dispose()
+            throw Error(msg)
+          }
+          this.fn = handle
+        } finally {
+          bot.dispose()
+          info.dispose()
+        }
+      } finally {
+        factory.dispose()
+      }
+    } catch (e) {
+      this.close()
+      throw e
+    }
+  }
+  take(result) {
+    if (result.error) {
+      const h = result.error
+      let msg = this.budget <= 0 ? '超过计算额度' : '策略异常或内存超限'
+      // Avoid invoking arbitrary toString/getters from inside the host.
+      if (!this.fn && this.budget > 0) {
+        const fmt = this.vm.evalCode('e=>{try{return (""+e).slice(0,160)}catch{return "编译失败"}}')
+        if (fmt.value) {
+          const val = this.vm.callFunction(fmt.value, this.vm.undefined, h)
+          if (val.value) {
+            if (this.vm.typeof(val.value) === 'string') msg = this.vm.getString(val.value)
+            val.value.dispose()
+          }
+          val.error?.dispose()
+          fmt.value.dispose()
+        } else fmt.error.dispose()
+      }
+      h.dispose()
+      throw Error(msg)
+    }
+    return result.value
+  }
+  call(data, cd, ammo) {
+    const vm = this.vm
+    this.budget = 12
+    const args = [vm.newString(data), vm.newNumber(cd), vm.newNumber(ammo)]
+    try {
+      const h = this.take(vm.callFunction(this.fn, vm.undefined, ...args))
+      try {
+        if (vm.typeof(h) !== 'number')
+          throw Error(vm.typeof(h) === 'string' ? vm.getString(h).slice(0, 200) : '返回值无效')
+        const n = vm.getNumber(h)
+        if (!Number.isInteger(n) || n < 0 || n > 17) throw Error('非法指令')
+        return n
+      } finally {
+        h.dispose()
+      }
+    } finally {
+      args.forEach((a) => a.dispose())
+    }
+  }
+  close() {
+    this.fn?.dispose()
+    this.vm.dispose()
+  }
+}
+export function config(g, t) {
+  return { id: t.id, seed: g.job.seed, rules: RULES, walls: g.walls }
+}
+export class Match {
+  constructor(mod, job, entries, validate = false) {
+    this.g = createGame(job)
+    this.errors = []
+    this.fail = job.slots.map(() => 0)
+    this.log = new Uint8Array(RULES.limit * job.slots.length)
+    this.bots = []
+    try {
+      for (const t of this.g.tanks) {
+        try {
+          this.bots.push(new Bot(mod, entries[t.id].code, config(this.g, t)))
+        } catch (e) {
+          if (validate) throw e
+          this.bots.push(null)
+          this.errors.push({ tick: 0, id: t.id, message: e.message })
+        }
+      }
+    } catch (e) {
+      this.close()
+      throw e
+    }
+  }
+  advance() {
+    const g = this.g,
+      n = this.bots.length
+    const data = JSON.stringify(snapshot(g))
+    const bytes = this.log.subarray(g.tick * n, (g.tick + 1) * n)
+    for (let i = 0; i < n; i++) {
+      const t = g.tanks[i],
+        b = this.bots[i]
+      if (!t.alive) {
+        bytes[i] = 4
+        continue
+      }
+      if (!b) {
+        bytes[i] = 255
+        continue
+      }
+      try {
+        bytes[i] = b.call(data, t.cooldown, t.ammo)
+        this.fail[i] = 0
+      } catch (e) {
+        bytes[i] = ++this.fail[i] >= 3 ? 255 : 4
+        if (this.errors.length < 96) this.errors.push({ tick: g.tick, id: t.id, message: e.message })
+      }
+    }
+    step(g, bytes)
+    if (g.done)
+      for (const bot of this.bots) {
+        try {
+          bot?.call(JSON.stringify(g.result), -1, 0)
+        } catch {
+          /* A post-game callback cannot affect scoring. */
+        }
+      }
+  }
+  record() {
+    const g = this.g
+    return {
+      version: VERSION,
+      job: g.job,
+      ticks: g.tick,
+      result: g.result,
+      events: g.events,
+      errors: this.errors,
+      log: this.log.slice(0, g.tick * this.bots.length),
+    }
+  }
+  close() {
+    this.bots.forEach((b) => b?.close())
+    this.bots = []
+  }
+}
