@@ -1,6 +1,6 @@
 import { openDB } from 'idb'
 import { schedule } from './engine.js'
-import { samples } from './demo.js'
+import { installEntrant } from './roster.js'
 const db =
   typeof indexedDB === 'undefined'
     ? null
@@ -9,8 +9,17 @@ const db =
           for (const name of ['bots', 'runs', 'rounds']) d.createObjectStore(name)
         },
       })
-export async function bots() {
-  return (await db).get('bots', 1).then((v) => v ?? samples)
+export async function bots(defaults) {
+  const tx = (await db).transaction('bots', 'readwrite')
+  const store = tx.store
+  const list = await store.get(1)
+  const key = 'installed:' + defaults[0].id
+  if (await store.get(key)) return list ?? defaults
+  const updated = list ? installEntrant(list, defaults[0]) : defaults
+  await store.put(updated, 1)
+  await store.put(true, key)
+  await tx.done
+  return updated
 }
 export async function saveBots(list) {
   await (await db).put('bots', list, 1)

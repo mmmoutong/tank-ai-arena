@@ -37,6 +37,8 @@ import { schedule, createGame } from './engine.js'
 import { renderer } from './draw.js'
 import { replay } from './replay.js'
 import { samples, palette } from './demo.js'
+import { roster } from './roster.js'
+import astraSource from '../strategies/6.3astra.js?raw'
 import * as db from './db.js'
 import brief from '../docs/AI.md?raw'
 const icons = {
@@ -99,7 +101,8 @@ const navs = [
   ['bots', 'bot', '策略库'],
   ['history', 'history', '回放'],
 ]
-let library = await db.bots(),
+const builtins = roster(astraSource)
+let library = await db.bots(builtins),
   runs = await db.listRuns()
 let demoSeed = 6825,
   S = null,
@@ -189,9 +192,9 @@ function stop() {
   S = null
 }
 function demo() {
-  const job = { slots: samples.map((_, i) => i), seed: demoSeed++, duel: false, map: 0 }
+  const job = { slots: builtins.map((_, i) => i), seed: demoSeed++, duel: false, map: 0 }
   S = {
-    run: { entries: samples, mode: 'demo', total: 1, seed: job.seed, done: 0 },
+    run: { entries: builtins, mode: 'demo', total: 1, seed: job.seed, done: 0 },
     jobs: [job],
     records: [],
     fast: false,
@@ -427,7 +430,7 @@ function paint(final = false) {
         .reverse()
         .map((e) => '<span>' + eventText(e, entries) + '</span>')
         .join('')
-    : `<span class="dim">${s.demo ? '演示策略 · 型号仅作示例' : '等待首次击杀'}</span>`
+    : `<span class="dim">${s.demo ? '6.3astra 参赛版 · 其余 7 份为示例' : '等待首次击杀'}</span>`
   if (!g.done && !s.fault) $('finish').hidden = true
   const drawer = $('tray')
   if (!drawer.hidden && (final || Number(drawer.dataset.count) !== g.events.length))
@@ -681,21 +684,21 @@ async function restart(run) {
 function libraryPage() {
   page(
     '策略库',
-    '使用具体型号作为名牌。内置示例使用同一套巡逻算法的变体，型号仅作演示，不代表模型实测。',
+    '6.3astra 使用独立编写的参赛策略。标注「示例」的策略来自同一套巡逻算法，型号仅作演示。',
     btn('brief', '编程说明', 'clipboard') + btn('edit', '导入策略', 'plus', 'primary'),
     `<div class="drop" id="drop" tabindex="0" role="button" data-act="file">拖入 .js 文件，或点击选择文件</div>
     <div class="cards">${library
       .map(
         (e, i) => `<div class="panel">
       <div class="row"><div class="bot-icon" style="color:${e.color}">${icon('bot')}</div>
-      <div><h3>${esc(e.name)}</h3><small>${esc(e.version)}　·　${e.id.startsWith('demo') ? '示例策略' : '本地策略'}</small></div></div>
+      <div><h3>${esc(e.name)}</h3><small>${esc(e.version)}　·　${isSample(e) ? '示例策略' : e.id === builtins[0].id ? '参赛策略' : '本地策略'}</small></div></div>
       <div class="sep"></div><div class="actions">
         ${btn('edit', '查看 / 新版本', 'file-code', 'small', i)}
         ${btn('exportBot', '', 'download', 'flat icon push', i, '导出 .js')}
         ${btn('removeBot', '', 'trash-2', 'flat icon', i, '删除策略')}</div></div>`,
       )
       .join('')}</div>
-        <div class="row mt">${btn('restore', '补回示例策略', 'refresh-ccw', 'flat')}${btn('exportBots', '导出策略库', 'download', 'flat')}${btn('importBots', '导入策略库', 'upload', 'flat')}</div>`,
+        <div class="row mt">${btn('restore', '补回内置策略', 'refresh-ccw', 'flat')}${btn('exportBots', '导出策略库', 'download', 'flat')}${btn('importBots', '导入策略库', 'upload', 'flat')}</div>`,
   )
   $('drop').ondragover = (e) => {
     e.preventDefault()
@@ -1032,7 +1035,7 @@ async function action(el) {
     case 'restore':
       library = [
         ...library,
-        ...samples.filter(
+        ...builtins.filter(
           (e) => !library.some((b) => b.id === e.id || (b.name === e.name && b.version === e.version)),
         ),
       ]
