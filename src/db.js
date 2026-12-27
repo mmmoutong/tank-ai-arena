@@ -1,6 +1,6 @@
 import { openDB } from 'idb'
-import { schedule } from './engine.js'
-import { installEntrant } from './roster.js'
+import { schedule, scheduleVersion } from './engine.js'
+import { migrateRoster, retiredEntries } from './roster.js'
 const db =
   typeof indexedDB === 'undefined'
     ? null
@@ -10,12 +10,16 @@ const db =
         },
       })
 export async function bots(defaults) {
-  const tx = (await db).transaction('bots', 'readwrite')
+  const database = await db
+  const key = 'installed:arena-v4'
+  const existing = await database.get('bots', 1)
+  if (await database.get('bots', key)) return (await database.get('bots', 1)) ?? defaults
+  const retired = await retiredEntries(existing ?? [])
+  const tx = database.transaction('bots', 'readwrite')
   const store = tx.store
   const list = await store.get(1)
-  const key = 'installed:' + defaults[0].id
   if (await store.get(key)) return list ?? defaults
-  const updated = list ? installEntrant(list, defaults[0]) : defaults
+  const updated = migrateRoster(list ?? [], retired, defaults)
   await store.put(updated, 1)
   await store.put(true, key)
   await tx.done
@@ -24,28 +28,12 @@ export async function bots(defaults) {
 export async function saveBots(list) {
   await (await db).put('bots', list, 1)
 }
-export function stats(entries, results) {
-  const table = entries.map((e, id) => ({ id, ...e, points: 0, wins: 0, kills: 0, ticks: 0, played: 0 }))
-  const pairs = table.map(() => table.map(() => [0, 0, 0]))
-  for (const result of results) {
-    if (!result) continue
-    for (const a of result) {
-      const row = table[a.id]
-      row.points += a.points
-      row.kills += a.kills
-      row.ticks += a.ticks
-      row.played++
-      if (a.win) row.wins++
-      if (result.length === 2) {
-        const b = result.find((r) => r !== a)
-        pairs[a.id][b.id][a.rank === 1 ? 0 : a.rank === 2 ? 2 : 1]++
-      }
-    }
-  }
-  return { table: table.sort((a, b) => b.points - a.points), pairs }
+export { stats } from './stats.js'
+export function runJobs(run) {
+  return schedule(run.mode, run.entries.length, run.maps, run.seed, run.scheduleVersion ?? 1)
 }
-export function newRun(mode, entries, maps, seed) {
-  const jobs = schedule(mode, entries.length, maps, seed)
+export function newRun(mode, entries, maps, seed, version = scheduleVersion) {
+  const jobs = schedule(mode, entries.length, maps, seed, version)
   return {
     id: crypto.randomUUID(),
     time: Date.now(),
@@ -53,6 +41,7 @@ export function newRun(mode, entries, maps, seed) {
     entries,
     maps,
     seed,
+    scheduleVersion: version,
     total: jobs.length,
     done: 0,
   }
@@ -75,13 +64,32 @@ export async function commit(run, index, record) {
 }
 export const readRound = async (id, i) => (await db).get('rounds', [id, i])
 const range = (id) => IDBKeyRange.bound([id, 0], [id, 1e8])
-export async function loadRecords(id) {
-  const tx = (await db).transaction('rounds')
-  const [keys, records] = await Promise.all([tx.store.getAllKeys(range(id)), tx.store.getAll(range(id))])
-  let out = []
-  records.forEach((r, i) => {
-    out[keys[i][1]] = r
-  })
+// Keep only what the standings and the round list need in memory.
+// Full logs and timelines remain in IndexedDB for replay and export.
+export function roundSummary({ result, job, ticks, errors }) {
+  return { result, job, ticks, errorCount: errors.length }
+}
+export async function* recordBatches(id, end = 1e8) {
+  const database = await db
+  const size = 256
+  let start = 0
+  while (start < end) {
+    const store = database.transaction('rounds').store
+    const bounds = IDBKeyRange.bound([id, start], [id, end], false, true)
+    const [keys, records] = await Promise.all([store.getAllKeys(bounds, size), store.getAll(bounds, size)])
+    if (!keys.length) break
+    yield { keys, records }
+    start = keys.at(-1)[1] + 1
+    if (keys.length < size) break
+  }
+}
+export async function loadSummaries(id) {
+  const out = []
+  for await (const { keys, records } of recordBatches(id)) {
+    records.forEach((r, i) => {
+      out[keys[i][1]] = roundSummary(r)
+    })
+  }
   return out
 }
 export async function removeRun(id) {

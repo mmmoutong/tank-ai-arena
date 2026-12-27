@@ -1,6 +1,6 @@
 import variant from '@jitl/quickjs-singlefile-cjs-release-sync'
 import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core'
-import { RULES, createGame, snapshot, step } from './engine.js'
+import { arenaRules, RULES, createGame, snapshot, step } from './engine.js'
 let loaded
 export const loadVM = () => (loaded ??= newQuickJSWASMModuleFromVariant(variant))
 export const VERSION = 1
@@ -11,28 +11,31 @@ const adapter = `(function(){
   const parse=JSON.parse, int=Number.isInteger, floor=Math.floor, mul=Math.imul
   const err=e=>{try{return (''+e).slice(0,200)}catch{return "策略异常"}}
   return (bot,config)=>{
-    let state=parse(config),seed=state.seed^state.id*99991
+    const state=parse(config), modern=state.version===4, id=state.id
+    let seed=state.seed^state.id*99991
     Math.random=()=>{seed=(mul(seed,1664525)+1013904223)>>>0;return seed/4294967296}
     try{if(typeof bot.update!=="function")return "缺少 update 函数"
       if(bot.init)bot.init(state)
     }catch(e){return err(e)}
-    const id=state.id
     return (data,cd,ammo)=>{
       try{
         if(cd===-1){if(bot.onEnd)bot.onEnd(parse(data));return 4}
         const s=parse(data)
         s.me=s.tanks.find(t=>t.id===id)
         s.me.cooldown=cd;s.me.ammo=ammo
-        const {move,turn,fire}=bot.update(s)
+        const action=bot.update(s), {move,turn,fire}=action
+        const use=modern && action.useItem
+        if(modern && typeof use!=="boolean")return "v4 要求 useItem 为布尔值，请更新策略接口"
         if(!int(move)||move< -1||move>1||!int(turn)||turn< -1||turn>1||typeof fire!=="boolean")
           return "指令格式错误，需要 move、turn 和 fire"
-        return move+1+(turn+1)*3+(fire?9:0)
+        return move+1+(turn+1)*3+(fire?9:0)+(use?18:0)
       }catch(e){return err(e)}
     }
   }
 })()`
 export class Bot {
   constructor(mod, source, config) {
+    this.modern = config.version === 4
     this.vm = mod.newContext()
     const vm = this.vm
     vm.runtime.setMemoryLimit(8 * 1024 * 1024)
@@ -99,7 +102,7 @@ export class Bot {
   }
   call(data, cd, ammo) {
     const vm = this.vm
-    this.budget = 12
+    this.budget = this.modern ? 24 : 12
     const args = [vm.newString(data), vm.newNumber(cd), vm.newNumber(ammo)]
     try {
       const h = this.take(vm.callFunction(this.fn, vm.undefined, ...args))
@@ -107,7 +110,7 @@ export class Bot {
         if (vm.typeof(h) !== 'number')
           throw Error(vm.typeof(h) === 'string' ? vm.getString(h).slice(0, 200) : '返回值无效')
         const n = vm.getNumber(h)
-        if (!Number.isInteger(n) || n < 0 || n > 17) throw Error('非法指令')
+        if (!Number.isInteger(n) || n < 0 || n > (this.modern ? 35 : 17)) throw Error('非法指令')
         return n
       } finally {
         h.dispose()
@@ -122,6 +125,8 @@ export class Bot {
   }
 }
 export function config(g, t) {
+  if (g.zone)
+    return { version: 4, mode: g.job.mode, id: t.id, seed: g.job.seed, rules: arenaRules, walls: g.walls }
   return { id: t.id, seed: g.job.seed, rules: RULES, walls: g.walls }
 }
 export class Match {
@@ -183,7 +188,8 @@ export class Match {
   record() {
     const g = this.g
     return {
-      version: VERSION,
+      version: g.zone ? 2 : VERSION,
+      ...(g.zone ? { timeline: g.timeline } : {}),
       job: g.job,
       ticks: g.tick,
       result: g.result,

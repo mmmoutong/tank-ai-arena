@@ -9,7 +9,10 @@
     "test": "node --test",
     "start": "node serve.mjs",
     "bench": "node bench.mjs",
-    "bench:astra": "node bench.mjs --astra"
+    "bench:astra": "node bench.mjs --astra",
+    "kit": "node scripts/build-kit.mjs",
+    "prebuild": "npm run kit",
+    "predev": "npm run kit"
   },
   "dependencies": {
     "@jitl/quickjs-singlefile-cjs-release-sync": "^0.32.0",

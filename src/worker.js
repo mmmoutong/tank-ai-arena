@@ -1,3 +1,4 @@
+import { probe } from './probe.js'
 import { loadVM, Match } from './runtime.js'
 let match,
   timer,
@@ -12,9 +13,9 @@ function close() {
   match?.close()
   match = null
 }
-function sendFrame() {
-  const { tick, tanks, bullets, events, done } = match.g
-  post('frame', { frame: { tick, tanks, bullets, events, done } })
+function frame() {
+  const { tick, tanks, bullets, events, done, result, zone, drop, pickups, mines, timeline, fx } = match.g
+  return { tick, tanks, bullets, events, done, result, zone, drop, pickups, mines, timeline, fx }
 }
 function pump() {
   if (!match || paused) return
@@ -27,12 +28,12 @@ function pump() {
       if (!fast) debt--
       if (performance.now() - now > 30) break
     }
-    if (!fast) sendFrame()
+    if (!fast && !match.g.done) post('frame', { frame: frame() })
     if (match.g.done) {
       const record = match.record()
-      const { tick, tanks, bullets, events, done, result } = match.g
+      const finalFrame = frame()
       close()
-      post('end', { record, finalFrame: { tick, tanks, bullets, events, done, result } })
+      post('end', { record, finalFrame })
     } else {
       if (fast) post('pulse', { tick: match.g.tick })
       timer = setTimeout(pump, fast ? 0 : Math.max(1, Math.min(16, ((1 - debt) * 16.666) / speed)))
@@ -58,14 +59,8 @@ onmessage = async ({ data }) => {
     fast = data.fast
     paused = false
     const mod = await loadVM()
-    match = new Match(mod, data.job, data.entries, data.type === 'check')
-    if (data.type === 'check') {
-      for (let i = 0; i < 90 && !match.g.done; i++) match.advance()
-      const err = match.errors.find((x) => x.id === 0)
-      close()
-      post('checked', { error: err?.message })
-      return
-    }
+    if (data.type === 'check') return post('checked', probe(mod, data.entries[0].code))
+    match = new Match(mod, data.job, data.entries)
     last = performance.now()
     debt = 0
     pump()

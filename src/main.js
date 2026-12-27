@@ -33,14 +33,24 @@ import {
   Radio,
   RefreshCcw,
 } from 'lucide'
-import { schedule, createGame } from './engine.js'
+import {
+  schedule,
+  scheduleVersion,
+  usesBalancedScoring,
+  createGame,
+  arenaRules,
+  RULES,
+} from './engine.js'
 import { renderer } from './draw.js'
-import { replay } from './replay.js'
-import { samples, palette } from './demo.js'
-import { roster } from './roster.js'
-import astraSource from '../strategies/6.3astra.js?raw'
+import { replay, restoreRecord } from './replay.js'
+import { palette } from './demo.js'
+import { exhibition as builtins } from './exhibition.js'
+import { itemNames, itemColors } from './items.js'
+import { installModels, maxEntrants } from './roster.js'
 import * as db from './db.js'
+import { RoundPool, workerLimit } from './round-pool.js'
 import brief from '../docs/AI.md?raw'
+import instructions from '../docs/提交提示词.txt?raw'
 const icons = {
   Swords,
   History,
@@ -91,7 +101,8 @@ const tag = (e) =>
 const clock = (t) =>
   [Math.floor(t / 3600), Math.floor(t / 60) % 60].map((n) => String(n).padStart(2, '0')).join(':')
 const date = (t) => new Date(t).toLocaleString('zh-CN', { hour12: false })
-const randomSeed = () => Math.floor(Math.random() * 900000) + 100000
+const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0]
+const maxMaps = 10000
 const mkWorker = () => new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
 const modes = { watch: '实时混战', cup: '混战锦标赛', duel: '单挑循环赛', demo: '模拟混战' }
 const navs = [
@@ -101,11 +112,9 @@ const navs = [
   ['bots', 'bot', '策略库'],
   ['history', 'history', '回放'],
 ]
-const builtins = roster(astraSource)
 let library = await db.bots(builtins),
   runs = await db.listRuns()
-let demoSeed = 6825,
-  S = null,
+let S = null,
   view = '',
   draw,
   playing = null,
@@ -115,6 +124,7 @@ let demoSeed = 6825,
   roundPage = 0,
   toastTimer,
   setupState
+const eligible = (e) => !isSample(e) && e.apiVersion === 4
 const isSample = (e) => e.version === '示例' || e.id.startsWith('demo')
 const getRoute = () => location.hash.slice(1) || 'watch'
 function toast(msg) {
@@ -172,6 +182,7 @@ function route() {
     arena()
   } else if (view === 'watch') {
     if (!S) demo()
+    prepareBoard(S)
     if (S.fast && !S.finished) {
       S.fast = false
       control()
@@ -187,14 +198,13 @@ window.addEventListener('hashchange', route)
 function stop() {
   if (!S) return
   clearTimeout(S.next)
-  clearTimeout(S.watchdog)
-  S.worker?.terminate()
+  S.pool?.stop()
   S = null
 }
 function demo() {
-  const job = { slots: builtins.map((_, i) => i), seed: demoSeed++, duel: false, map: 0 }
+  const [job] = schedule('demo', builtins.length, 1, randomSeed())
   S = {
-    run: { entries: builtins, mode: 'demo', total: 1, seed: job.seed, done: 0 },
+    run: { entries: builtins, mode: 'demo', scheduleVersion, total: 1, seed: job.seed, done: 0 },
     jobs: [job],
     records: [],
     fast: false,
@@ -204,28 +214,28 @@ function demo() {
 }
 function launch(run, records = [], fast = run.mode !== 'watch') {
   stop()
-  const jobs = schedule(run.mode, run.entries.length, run.maps, run.seed)
+  const jobs = db.runJobs(run)
   S = { run, records, jobs, fast, paused: false }
   startRound(jobs.findIndex((_, i) => !records[i]))
   navigate(fast ? 'result/' + run.id : 'watch')
 }
-function guard(s) {
-  clearTimeout(s.watchdog)
-  if (s.paused || s.finished || s.fault) return
-  s.watchdog = setTimeout(() => {
-    if (s !== S) return
-    if (document.hidden) return guard(s)
-    fault(s, '计算线程长时间未响应，已停止本局。已完成的比赛已保留。')
-  }, 15000)
-}
 function fault(s, message) {
-  clearTimeout(s.watchdog)
+  clearTimeout(s.next)
   s.fault = message
   s.paused = true
-  s.worker?.terminate()
-  if (view === 'watch') arena()
+  s.pool.stop()
+  if (view === 'watch') {
+    prepareBoard(s)
+    arena()
+  }
   if (view === 'result' && shown?.run.id === s.run.id) renderDetail()
   toast(message)
+}
+function prepareBoard(s) {
+  if (s.walls) return
+  const g = createGame(s.job)
+  s.walls = g.walls
+  s.frame ??= g
 }
 function startRound(index) {
   const s = S
@@ -235,88 +245,76 @@ function startRound(index) {
   }
   s.index = index
   s.job = s.jobs[index]
-  const g = createGame(s.job)
-  s.walls = g.walls
-  s.frame = g
+  s.walls = s.frame = null
+  if (!s.fast) prepareBoard(s)
   s.fault = ''
-  s.inBreak = false
-  if (!s.worker) s.worker = mkWorker()
-  const w = s.worker
-  w.onerror = (e) => {
-    if (S === s) fault(s, e.message || '比赛引擎加载失败')
-  }
-  w.onmessage = async ({ data: d }) => {
-    if (s !== S) return
-    if (d.type === 'fault') {
-      fault(s, d.error)
-      return
-    }
-    if (d.type === 'frame') {
-      s.frame = d.frame
+  s.pool ??= new RoundPool({
+    jobs: s.jobs,
+    entries: s.run.entries,
+    records: s.records,
+    limit: workerLimit(navigator),
+    createWorker: mkWorker,
+    onFault: (message) => fault(s, message),
+    onFrame: (frame) => {
+      s.frame = frame
       if (view === 'watch') paint()
-    }
-    if (d.type === 'pulse') s.frame.tick = d.tick
-    if (d.type !== 'end') {
-      guard(s)
-      return
-    }
-    clearTimeout(s.watchdog)
-    s.inBreak = true
-    const rec = d.record
-    s.records[index] = rec
-    if (!s.frame.done) s.frame = d.finalFrame
-    try {
-      if (!s.demo) await db.commit(s.run, index, rec)
-    } catch (e) {
-      delete s.records[index]
-      fault(s, '本地保存失败，请检查浏览器空间。' + e.message)
-      return
-    }
-    if (S !== s) return
-    const next = s.jobs.findIndex((_, i) => !s.records[i])
-    s.finished = next < 0
-    if (s.finished) {
-      s.worker.terminate()
-      s.worker = null
-    }
-    if (view === 'watch') paint(true)
-    if (
-      view === 'result' &&
-      shown?.run.id === s.run.id &&
-      (s.finished || !s.fast || Date.now() - (s.refreshed || 0) > 400)
-    ) {
-      renderDetail()
-      s.refreshed = Date.now()
-    }
-    if (view === 'history' && s.finished) historyPage()
-    if (s.demo) {
-      s.next = setTimeout(() => {
-        if (s === S && view === 'watch' && !modal.open) {
-          stop()
-          demo()
-          arena()
-        }
-      }, 2600)
-    } else if (!s.finished) {
-      const advance = () => {
-        if (S !== s) return
-        if (s.paused) {
-          s.next = setTimeout(advance, 150)
-          return
-        }
-        startRound(next)
-        if (view === 'watch') arena()
-      }
-      s.next = setTimeout(advance, s.fast ? 0 : 1800)
-    }
+    },
+    onEnd: (index, data) => finishRound(s, index, data),
+  })
+  s.pool.start(index, { fast: s.fast, paused: !!s.paused, speed })
+}
+async function finishRound(s, index, { record, finalFrame }) {
+  s.frame = finalFrame
+  try {
+    if (!s.demo) await db.commit(s.run, index, record)
+  } catch (e) {
+    if (s === S) fault(s, '本地保存失败，请检查浏览器空间。' + e.message)
+    return
   }
-  w.postMessage({ type: 'run', entries: s.run.entries, job: s.job, fast: s.fast, speed })
-  guard(s)
+  s.records[index] = s.demo ? record : db.roundSummary(record)
+  if (S !== s || s.fault) return
+  let next = index + 1
+  while (s.records[next]) next++
+  s.finished = next >= s.jobs.length
+  if (s.finished) {
+    s.pool.stop()
+    s.jobs.length = 0
+  }
+  if (view === 'watch' && !s.fast) paint(true)
+  if (
+    view === 'result' &&
+    shown?.run.id === s.run.id &&
+    (s.finished || !s.fast || Date.now() - (s.refreshed || 0) > Math.max(400, s.run.done / 100))
+  ) {
+    renderDetail()
+    s.refreshed = Date.now()
+  }
+  if (view === 'history' && s.finished) historyPage()
+  if (s.demo) {
+    s.next = setTimeout(() => {
+      if (s === S && view === 'watch' && !modal.open) {
+        stop()
+        demo()
+        arena()
+      }
+    }, 2600)
+  } else if (!s.finished) {
+    const advance = () => {
+      if (S !== s || s.fault) return
+      if (s.paused) {
+        s.next = setTimeout(advance, 150)
+        return
+      }
+      startRound(next)
+      if (view === 'watch') arena()
+    }
+    if (s.fast) advance()
+    else s.next = setTimeout(advance, 1800)
+  }
 }
 function control() {
   if (!S || S.finished || S.fault) return
-  if (!S.inBreak) S.worker.postMessage({ type: 'control', paused: S.paused, speed, fast: S.fast })
-  guard(S)
+  S.pool.control({ paused: S.paused, speed, fast: S.fast })
   if (view === 'watch') syncControls()
   if (view === 'result' && shown?.run === S.run) renderDetail()
 }
@@ -347,19 +345,59 @@ function toggle() {
   S.paused = !S.paused
   control()
 }
-function ranking(run, records, compact = false) {
-  const { table } = db.stats(
-    run.entries,
-    records.map((r) => r?.result),
-  )
-  return `<div class="table"><table><thead><tr><th>排名 · 策略</th><th>场次</th>${compact ? '' : '<th>胜率</th><th>场均击杀</th><th>平均生存</th>'}<th>积分</th></tr></thead><tbody>${table.map((e) => `<tr><td>${table.findIndex((q) => q.points === e.points) + 1}　${tag(e)}</td><td>${e.played}</td>${compact ? '' : `<td>${e.played ? ((100 * e.wins) / e.played).toFixed(1) + '%' : '—'}</td><td>${e.played ? (e.kills / e.played).toFixed(2) : '—'}</td><td>${e.played ? (e.ticks / 60 / e.played).toFixed(1) + ' 秒' : '—'}</td>`}<td class="lime"><b>${e.points}</b></td></tr>`).join('')}</tbody></table></div>`
+function scoringText(mode, version = scheduleVersion) {
+  if (version === 4)
+    return (
+      (mode === 'duel'
+        ? '单挑独胜 100 分，负方 0 分。仅同一步双方出局时各得 50 分。'
+        : '击杀每辆 10 分，最多 50 分。有效压制每次 5 分，最多 15 分。名次从 15 分递减至 0 分，并列平分对应名次分。独胜再加 20 分。') +
+      '按场均分排名，同分并列。'
+    )
+  if (!usesBalancedScoring(version))
+    return mode === 'duel'
+      ? '旧版累计积分，胜 1 分、平 0.5 分、负 0 分。'
+      : '旧版累计名次积分，击杀不加分。'
+  const rule =
+    mode === 'duel'
+      ? '每对交手局数相同。胜 100 分，平 50 分，负 0 分。异常出局判负。'
+      : '名次最高 60 分，并列取平均。每次击杀加 10 分，最多 20 分。独胜加 20 分。异常按当时出局计。'
+  return rule + '按场均分排名，同分并列。'
 }
-function matrix(run, records) {
-  const { pairs } = db.stats(
+function outcome(result, entries) {
+  const first = result?.[0]
+  if (first?.win) return tag(entries[first.id]) + ' 获胜'
+  return result?.every((t) => t.forfeit) ? '全部异常出局' : '平局'
+}
+function standings(run, records) {
+  return db.stats(
     run.entries,
     records.map((r) => r?.result),
+    run.scheduleVersion ?? 1,
   )
-  return `<div class="panel"><h2>胜负矩阵</h2><p>从左往右读，每格为行方的胜 / 平 / 负场数</p><div class="table"><table><thead><tr><th>策略</th>${run.entries.map((e) => `<th>${tag(e)}</th>`).join('')}</tr></thead><tbody>${pairs.map((row, i) => `<tr><td>${tag(run.entries[i])}</td>${row.map(([w, d, l]) => `<td class="${w > l ? 'win' : w < l ? 'lose' : ''}">${w + d + l ? [w, d, l].join(' / ') : '—'}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div>`
+}
+function ranking(run, table, compact = false) {
+  const version = run.scheduleVersion ?? 1
+  const modern = usesBalancedScoring(version)
+  const pressure = version === 4 && run.mode !== 'duel'
+  const rows = table.map((e) => {
+    const extra = compact
+      ? ''
+      : `
+      <td>${e.played ? ((100 * e.wins) / e.played).toFixed(1) + '%' : '—'}</td>
+      <td>${e.played ? (e.kills / e.played).toFixed(2) : '—'}</td>
+      ${pressure ? '<td>' + (e.played ? (e.pressures / e.played).toFixed(2) : '—') + '</td>' : ''}
+      <td>${e.played ? (e.ticks / 60 / e.played).toFixed(1) + ' 秒' : '—'}</td>
+      ${modern ? `<td class="${e.forfeits ? 'danger' : ''}">${e.forfeits}</td>` : ''}`
+    const points = modern ? (e.average?.toFixed(2) ?? '—') : e.points
+    return `<tr><td>${e.rank ?? '—'}　${tag(e)}</td><td>${e.played}</td>${extra}<td class="lime"><b>${points}</b></td></tr>`
+  })
+  return `<div class="table"><table><thead><tr><th>排名 · 策略</th><th>场次</th>
+    ${compact ? '' : '<th>胜率</th><th>场均击杀</th>' + (pressure ? '<th>场均压制</th>' : '') + '<th>平均生存</th>'}
+    ${modern && !compact ? '<th>异常出局</th>' : ''}
+    <th>${modern ? '场均分' : '累计积分'}</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+}
+function matrix(run, pairs) {
+  return `<div class="panel"><h2>胜负矩阵</h2><p>从左往右读，每格为行方的胜 / 平 / 负场数。${run.scheduleVersion === 3 ? '双方均异常出局时，各记一负。' : ''}</p><div class="table"><table><thead><tr><th>策略</th>${run.entries.map((e) => `<th>${tag(e)}</th>`).join('')}</tr></thead><tbody>${pairs.map((row, i) => `<tr><td>${tag(run.entries[i])}</td>${row.map(([w, d, l]) => `<td class="${w > l ? 'win' : w < l ? 'lose' : ''}">${w + d + l ? [w, d, l].join(' / ') : '—'}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div>`
 }
 
 function arena() {
@@ -374,7 +412,7 @@ function arena() {
         <span class="divider compact"></span><span class="dim compact">地图 #${job.seed}</span></div>
       <div class="row"><span id="alive"></span><span class="divider"></span>${btn('names', '', 'scan', 'flat icon compact', '', '切换名牌')}${btn('rank', '排名', 'list-ordered', 'flat small')}</div>
     </div>
-    <div class="stage"><canvas id="board" aria-label="坦克混战地图"></canvas><div id="finish" class="finish" hidden></div><div class="tray" id="tray" hidden></div></div>
+    <div class="broadcast"><div class="screen"><div class="stage"><canvas id="board" aria-label="坦克混战地图"></canvas><div id="finish" class="finish" hidden></div><div class="tray" id="tray" hidden></div></div>
     <div class="controls">
       <button class="primary play" id="play" data-act="toggle"></button>
       ${playing ? btn('back', '', 'rotate-ccw', 'flat icon', '', '回看 5 秒') : ''}
@@ -384,7 +422,7 @@ function arena() {
       ${playing ? btn('exitReplay', '返回', 'history', 'flat') : s.demo ? btn('next', '换一局', 'skip-forward', 'flat') : btn('results', '赛况', 'trophy', 'flat')}
       ${btn('full', '', 'maximize', 'flat icon', '', '全屏')}
     </div>
-    <div class="feed"><div class="events" id="events"></div>${btn('events', '击杀记录', 'activity', 'flat small')}</div>
+    <div class="feed"><div class="events" id="events"></div>${btn('events', '事件记录', 'activity', 'flat small')}</div></div><aside id="telemetry"></aside></div>
   </section>`
   if (preserveFull) {
     const el = document.createElement('template')
@@ -409,39 +447,201 @@ function syncControls() {
   $('play').setAttribute('aria-label', $('play').title)
   fill()
 }
+const seconds = (t) => (Math.max(0, t) / 60).toFixed(1) + 's'
+function mvp(result, entries) {
+  const top = Math.max(...result.map((t) => t.points))
+  return (
+    '<div class="mvp">积分第一　' +
+    result
+      .filter((t) => t.points === top)
+      .map((t) => tag(entries[t.id]))
+      .join(' · ') +
+    '　<b class="lime">' +
+    top.toFixed(2) +
+    '</b></div>'
+  )
+}
 function eventText(e, entries) {
-  const id = (x) => `<b style="color:${entries[x].color}">${esc(entries[x].name)}</b>`
-  return `<small>${clock(e.tick)}</small>　${e.by === null ? id(e.target) + ' 异常出局' : e.by === e.target ? id(e.target) + ' 被自己的炮弹击毁' : id(e.by) + (e.bounces ? ' 反弹击毁 ' : ' 击毁 ') + id(e.target)}`
+  const id = (x) => '<b style="color:' + entries[x].color + '">' + esc(entries[x].name) + '</b>'
+  const item = itemNames[e.item],
+    loc = ' (' + e.x + ', ' + e.y + ')'
+  let text
+  switch (e.type) {
+    case 'zone':
+      text = e.phase === 6 ? '全场闭圈' : '第 ' + e.phase + ' 次缩圈'
+      break
+    case 'preview':
+      text = '预告 · ' + item + loc
+      break
+    case 'drop':
+      text = '空投 · ' + item + ' 已落地' + loc
+      break
+    case 'pickup':
+      text = id(e.by) + ' 拾取 ' + item
+      break
+    case 'use':
+      text = id(e.by) + ' 使用 ' + item
+      break
+    case 'armed':
+      text = id(e.by) + ' 的地雷被触发'
+      break
+    case 'blast':
+      text = id(e.by) + ' 的地雷爆炸'
+      break
+    case 'pressure':
+      text =
+        id(e.by) +
+        ' 压制 ' +
+        id(e.target) +
+        ' · 弹 #' +
+        e.bullet +
+        '<small>　原路线预计命中，目标变线 · ' +
+        (e.tick - e.from) +
+        ' 步</small>'
+      break
+    default:
+      if (e.cause === 'outside') text = id(e.target) + ' 连续出圈 2 秒'
+      else if (e.by === null) text = id(e.target) + ' 异常出局'
+      else if (e.by === e.target) text = id(e.target) + (e.cause === 'mine' ? ' 触雷自毁' : ' 回头弹自毁')
+      else
+        text =
+          id(e.by) +
+          (e.cause === 'mine' ? ' 地雷击毁 ' : e.bounces ? ' 反弹 ' + e.bounces + ' 次击毁 ' : ' 击毁 ') +
+          id(e.target)
+  }
+  return (
+    '<small>' +
+    clock(e.tick) +
+    '.' +
+    String(Math.floor(((e.tick % 60) * 100) / 60)).padStart(2, '0') +
+    '</small>　' +
+    text
+  )
+}
+function telemetry(g, entries, duel, final) {
+  const el = $('telemetry')
+  const key = Math.floor(g.tick / 6) + '-' + g.events.length + '-' + (g.timeline?.length || 0)
+  if (el.dataset.key === key && !final && !g.done) return
+  el.dataset.key = key
+  const zone = g.zone
+  const windowText = !zone
+    ? '经典规则'
+    : g.tick < 60
+      ? '开火解锁'
+      : !zone.nextTick
+        ? '全场闭圈'
+        : zone.nextCells.length
+          ? '下次缩圈'
+          : '全场关闭'
+  const time = !zone
+    ? ''
+    : g.tick < 60
+      ? 60 - g.tick
+      : zone.nextTick
+        ? zone.nextTick - g.tick
+        : arenaRules.limit - g.tick
+  const supply = g.drop
+    ? '<b style="color:' +
+      itemColors[g.drop.type] +
+      '">' +
+      itemNames[g.drop.type] +
+      '　' +
+      seconds(g.drop.readyTick - g.tick) +
+      '</b>'
+    : g.pickups?.length
+      ? g.pickups
+          .map((p) => '<b style="color:' + itemColors[p.type] + '">' + itemNames[p.type] + '</b>')
+          .join(' · ')
+      : g.tick >= 3600
+        ? '投放结束'
+        : '下次空投　' + seconds(300 - (g.tick % 300))
+  const rows = [...g.tanks]
+    .sort((a, b) => b.alive - a.alive || b.kills - a.kills || b.pressures - a.pressures || a.id - b.id)
+    .map((t) => {
+      const status = !t.alive
+        ? '出局'
+        : t.outsideTicks
+          ? '回圈 ' + seconds(120 - t.outsideTicks)
+          : t.item
+            ? itemNames[t.item]
+            : t.superReady
+              ? '超级待发'
+              : t.rapidUntil > g.tick
+                ? '极速 ' + seconds(t.rapidUntil - g.tick)
+                : '●'.repeat(t.ammo)
+      return (
+        '<div class="driver ' +
+        (!t.alive ? 'out' : '') +
+        '">' +
+        tag(entries[t.id]) +
+        '<small style="color:' +
+        (t.outsideTicks ? 'var(--red)' : itemColors[t.item] || '') +
+        '">' +
+        status +
+        '</small><strong>' +
+        t.kills +
+        (duel || !zone ? '' : ' <i>/</i> ' + t.pressures) +
+        '</strong></div>'
+      )
+    })
+    .join('')
+  el.innerHTML =
+    '<div class="phase"><div class="line"><b>' +
+    windowText +
+    '</b><strong>' +
+    (zone ? seconds(time) : '') +
+    '</strong></div>' +
+    (zone
+      ? '<div class="sectors">' +
+        Array.from(
+          { length: 6 },
+          (_, i) => '<i class="' + (i >= zone.phase ? 'safe' : '') + '"></i>',
+        ).join('') +
+        '</div><div class="supply">' +
+        supply +
+        '</div>'
+      : '') +
+    '</div><div class="line board-title"><b>战况</b><small>击杀' +
+    (duel || !zone ? '' : ' / 压制') +
+    '</small></div><div class="drivers">' +
+    rows +
+    '</div>' +
+    (zone
+      ? '<div class="legend"><span>┄</span> 下一圈　<em>■</em> 圈外<br>反弹上限　普通 5 次 · 强化 10 次</div>'
+      : '')
 }
 function paint(final = false) {
   const s = playing || S,
     g = s.frame,
     entries = s.run.entries
-  draw(g, entries, s.walls, names)
+  draw(g, entries, s.walls, names, playing?.rec.timeline)
   $('alive').innerHTML =
     `<b class="lime">${g.tanks.filter((t) => t.alive).length}</b> <span class="dim">/ ${g.tanks.length} 存活</span>`
-  $('clock').textContent = clock(g.tick) + ' / ' + clock(playing ? s.rec.ticks : 5400)
-  $('seek').max = playing ? s.rec.ticks : 5400
+  const max = g.zone ? arenaRules.limit : RULES.limit
+  const events = playing?.rec.timeline?.filter((e) => e.tick <= g.tick) || g.timeline || g.events
+  telemetry(g, entries, s.job.duel, final)
+  $('clock').textContent = clock(g.tick) + ' / ' + clock(playing ? s.rec.ticks : max)
+  $('seek').max = playing ? s.rec.ticks : max
   $('seek').disabled = !playing && !s.records[s.index]
   $('seek').value = g.tick
-  $('events').innerHTML = g.events.length
-    ? g.events
+  $('events').innerHTML = events.length
+    ? events
         .slice(-2)
         .reverse()
         .map((e) => '<span>' + eventText(e, entries) + '</span>')
         .join('')
-    : `<span class="dim">${s.demo ? '6.3astra 参赛版 · 其余 7 份为示例' : '等待首次击杀'}</span>`
+    : `<span class="dim">${s.demo ? builtins.length + ' 辆示例坦克 · 固定炮口 · 一击淘汰' : '等待首次击杀'}</span>`
   if (!g.done && !s.fault) $('finish').hidden = true
   const drawer = $('tray')
-  if (!drawer.hidden && (final || Number(drawer.dataset.count) !== g.events.length))
+  if (!drawer.hidden && (final || Number(drawer.dataset.count) !== events.length))
     tray(drawer.dataset.type, true)
   if ((final || playing) && (g.done || s.fault) && $('finish').hidden) {
-    const r = g.result?.[0] || s.records[s.index]?.result[0]
+    const result = g.result || s.records[s.index]?.result
     $('finish').hidden = false
     $('finish').innerHTML = s.fault
       ? `<h2>本局中断</h2><p>${esc(s.fault)}</p>${btn('toggle', '重试', 'refresh-ccw')}`
-      : `<h2>${r?.win ? tag(entries[r.id]) + ' 获胜' : '平局'}</h2>
-      <p>${(g.tick / 60).toFixed(2)} 秒 · ${g.events.length} 辆出局</p>
+      : `<h2>${outcome(result, entries)}</h2>
+      ${g.zone && !s.job.duel ? mvp(result, entries) : ''}<p>${(g.tick / 60).toFixed(2)} 秒 · ${g.events.length} 辆出局</p>
       <div class="row">${playing ? btn('again', '重新播放', 'rotate-ccw', 'primary') : s.demo ? btn('next', '下一局', 'skip-forward', 'primary') : btn('results', '查看赛况', 'trophy', 'primary')}
       ${!playing && s.records[s.index] ? btn('instant', '回放', 'history') : ''}</div>`
     syncControls()
@@ -452,18 +652,23 @@ function tray(type, refresh = false) {
     s = playing || S
   if (!refresh) t.hidden = !t.hidden && t.dataset.type === type
   t.dataset.type = type
-  t.dataset.count = s.frame.events.length
+  const events =
+    playing?.rec.timeline?.filter((e) => e.tick <= s.frame.tick) || s.frame.timeline || s.frame.events
+  t.dataset.count = events.length
   t.innerHTML =
-    `<div class="line mb"><b>${type === 'rank' ? '累计积分 · 已结算局' : '击杀记录'}</b>${btn('hide', '', 'x', 'flat icon', '', '收起')}</div>` +
+    `<div class="line mb"><b>${type === 'rank' ? '排名 · 已结算局' : '事件记录'}</b>${btn('hide', '', 'x', 'flat icon', '', '收起')}</div>` +
     (type === 'rank'
-      ? ranking(s.run, s.records, true)
-      : s.frame.events.map((e) => '<p>' + eventText(e, s.run.entries) + '</p>').join('') ||
-        '<p>暂无击杀</p>')
+      ? ranking(s.run, standings(s.run, s.records).table, true)
+      : events
+          .slice()
+          .reverse()
+          .map((e) => '<p>' + eventText(e, s.run.entries) + '</p>')
+          .join('') || '<p>等待交战</p>')
   fill()
 }
-function playRecord(run, records, index, at = 0, paused = false) {
-  const rec = records[index],
-    get = replay(rec)
+async function playRecord(run, records, index, at = 0, paused = false) {
+  const rec = run.mode === 'demo' ? records[index] : await db.readRound(run.id, index)
+  const get = replay(rec)
   const frame = get(at)
   playing = {
     run,
@@ -508,24 +713,31 @@ function animation(now) {
 requestAnimationFrame(animation)
 
 function settings(mode, inModal = false, rosterList = library) {
+  const selected = rosterList.filter(eligible).slice(0, maxEntrants)
   const roster = rosterList
     .map(
       (e, i) =>
-        `<label class="check"><input type="checkbox" name="pick" value="${i}" ${i < 8 ? 'checked' : ''}>${tag(e)}<small class="push">${esc(e.version)}</small></label>`,
+        `<label class="check"><input type="checkbox" name="pick" value="${i}" ${selected.includes(e) ? 'checked' : ''}>${tag(e)}<small class="push">${esc(e.version)}</small></label>`,
     )
     .join('')
   const content = `<div id="setup">
     <div class="modes">${['watch', 'cup', 'duel'].map((m) => btn('mode', modes[m], '', m === mode ? 'active' : '', m)).join('')}</div>
     <div class="settings">
-      <label>赛程规模<select id="maps"><option value="3">快速测试 · 3 张图</option><option value="10">标准赛 · 10 张图</option><option value="50">深度评测 · 50 张图</option><option value="0">自定义</option></select></label>
-      <label id="custom" hidden>地图张数<input type="number" id="mapcount" min="1" max="100" value="5"></label>
-      <label>首张地图种子<input type="number" id="seed" min="0" max="4294967295" value="${randomSeed()}"></label>
+      <label>${mode === 'duel' ? '每对交手局数' : '比赛局数'}<select id="maps"><option value="3">快速测试 · 3 局</option><option value="10">标准赛 · 10 局</option><option value="50">深度评测 · 50 局</option><option value="0">自定义</option></select></label>
+      <label id="custom" hidden>自定义局数（1–10,000）<input type="number" id="mapcount" min="1" max="${maxMaps}" value="5"></label>
       <label>运行方式<select id="runmode"><option value="watch">实时观战</option><option value="fast" ${mode !== 'watch' ? 'selected' : ''}>快速模拟</option></select></label>
     </div>
-    <div class="line mb"><h3>选择参赛策略 <span id="total" class="lime"></span></h3><div class="actions">${btn('clear', '清空', '', 'flat small')}${btn('all', '选前 8 个', '', 'flat small')}${btn('bots', '管理策略', 'bot', 'small')}</div></div>
-    <div class="two">${roster || '<p>请先导入策略。</p>'}</div>
+    <div class="line mb"><h3>选择参赛策略 <span id="total" class="lime"></span></h3><div class="actions">${btn('clear', '清空', '', 'flat small')}${btn('all', '选正式', '', 'flat small')}${btn('examples', '选示例', '', 'small')}${btn('bots', '管理策略', 'bot', 'small')}</div></div>
+    <p id="lineup"></p><div class="two">${roster || '<p>请先导入策略。</p>'}</div>
     <div class="sep"></div>
-    <p>${mode === 'duel' ? '两两配对，每张地图交换出生点打两局。胜 1 分、平 0.5 分、负 0 分。' : '每张地图轮换所有出生点，按最终名次积分，并列平分所占名次的分数。'}</p>
+    <details class="rules"><summary>查看战斗规则 · v4</summary>
+      <p>前 1 秒只能移动和转向。炮口随车头，一击淘汰。炮弹最多同时 5 发，普通弹反弹 5 次，强化弹 10 次，反弹后能击毁自己。</p>
+      <p>每 5 秒空投一件，提前 2 秒预告。一次携带一件，自主使用。极速装填持续 4 秒，超级反弹强化下一发。地雷 1 秒后布防，敌车靠近后 0.6 秒爆炸，炮弹可引爆。</p>
+      <p>15 秒起每 10 秒缩圈，65 秒全场关闭。连续在圈外 2 秒出局，回圈清零。黄虚线围出下一圈，红色斜纹为圈外。</p>
+      <p>混战中，当炮弹预计会命中对方原路线，对方改变走位并脱离时，射手可得压制分。同一发弹只记一次，随后命中则取消压制。同一射手对同一目标间隔至少 1 秒。</p>
+    </details>
+    <p>每局随机生成地图、出生点和朝向。${scoringText(mode)}</p>
+    <p id="largeRun" hidden>长赛事会占用较多本机空间。单个备份的导入上限为 150 MiB，建议分场进行。</p>
     <div class="line mt"><b id="estimate"></b>${btn('begin', '开始比赛', 'play', 'primary')}</div>
     ${S && !S.demo && !S.finished ? '<p class="danger">新比赛将暂停当前赛事。已完成的对局保留在回放页，可以稍后继续。</p>' : ''}
   </div>`
@@ -534,8 +746,8 @@ function settings(mode, inModal = false, rosterList = library) {
     page(
       modes[mode],
       mode === 'cup'
-        ? '在相同地图上轮换出生点，比较策略的长期表现。'
-        : '让每对策略交换起点，查看彼此的胜负记录。',
+        ? '每局一张新地图，按场均分排名。'
+        : '随机安排对阵顺序、地图、出生点和朝向，记录每对策略的胜负。',
       '',
       `<div class="panel">${content}</div>${runCards(runs.filter((r) => r.mode === mode).slice(0, 4))}`,
     )
@@ -550,46 +762,55 @@ function estimate() {
   )
   const n = list.length,
     maps = +root.querySelector('#maps').value || +root.querySelector('#mapcount').value
-  const seed = root.querySelector('#seed').valueAsNumber,
-    mode = setupState.mode
-  const valid =
-    n >= 2 &&
-    n <= 8 &&
-    Number.isInteger(maps) &&
-    maps > 0 &&
-    maps <= 100 &&
-    Number.isInteger(seed) &&
-    seed >= 0 &&
-    seed < 4294967296
+  const mode = setupState.mode
+  const valid = n >= 2 && n <= maxEntrants && Number.isInteger(maps) && maps > 0 && maps <= maxMaps
   root.querySelector('#custom').hidden = root.querySelector('#maps').value !== '0'
-  root.querySelector('#total').textContent = n + ' / 8'
+  root.querySelector('#lineup').textContent = list.some(isSample)
+    ? '已选择示例策略，成绩仅供演示。'
+    : n < 2
+      ? '正式比赛请先导入至少两份 v4 策略。点击「选示例」可体验比赛。'
+      : '已选正式策略 · 一击淘汰 · 固定炮口 · 15 秒开始缩圈'
+  root.querySelector('#total').textContent = n + ' / ' + maxEntrants
+  const total = mode === 'duel' ? ((n * (n - 1)) / 2) * maps : maps
+  root.querySelector('#largeRun').hidden = !valid || total < 10000
   root.querySelector('#estimate').textContent = valid
-    ? `${maps} 张地图　共 ${(mode === 'duel' ? n * (n - 1) : n) * maps} 局`
-    : '请选 2–8 份策略，检查种子和地图数量'
+    ? mode === 'duel'
+      ? `每对 ${maps} 局　共 ${total} 局`
+      : `共 ${maps} 局　${maps} 张随机地图`
+    : `请选择 2–${maxEntrants} 份策略，局数须为 1–10,000 的整数`
   root.querySelector('[data-act=begin]').disabled = !valid
-  return { valid, mode, maps, seed, list, fast: root.querySelector('#runmode').value === 'fast' }
+  return { valid, mode, maps, list, fast: root.querySelector('#runmode').value === 'fast' }
 }
 async function begin(el) {
-  const { valid, mode, maps, seed, list, fast } = estimate()
+  const { valid, mode, maps, list, fast } = estimate()
   if (!valid) return
   el.disabled = true
+  try {
+    for (const e of list) if (!eligible(e) && !isSample(e)) await validate(e)
+  } catch (error) {
+    el.disabled = false
+    throw Error('旧版策略需要更新到 v4 · ' + error.message)
+  }
   const used = new Set()
   const entries = list.map((e) => {
     const color = used.has(e.color) ? palette.find((c) => !used.has(c)) : e.color
     used.add(color)
     return { ...e, color }
   })
-  const run = db.newRun(mode, entries, maps, seed)
+  const run = db.newRun(mode, entries, maps, randomSeed())
   await db.putRun(run)
   runs.unshift(run)
   modal.close()
   launch(run, [], fast)
 }
+function mapLabel(run) {
+  return run.scheduleVersion >= 2 ? run.total + ' 张随机地图' : run.maps + ' 张地图（旧赛制）'
+}
 function runCards(list) {
   return `<div class="history">${list
     .map(
       (r) => `<div class="item">
-    <div><h3>${modes[r.mode]}　<small>${r.entries.some((e) => e.version === '示例') ? '含示例 · ' : ''}${r.entries.length} 个策略 · ${r.maps} 张地图</small></h3><small>${date(r.time)} · #${r.seed}</small></div>
+    <div><h3>${modes[r.mode]}　<small>${r.entries.some((e) => e.version === '示例') ? '含示例 · ' : ''}${r.entries.length} 个策略 · ${mapLabel(r)}</small></h3><small>${date(r.time)} · #${r.seed}</small></div>
     <div><b>${r.done} / ${r.total}</b> <span class="dim">局　${r.done === r.total ? '已完成' : S?.run === r && !S.paused && !S.fault ? '进行中' : '可续跑'}</span></div>
     <div class="actions">${btn('detail', '赛况与回放', 'chevron-right', '', r.id)}${btn('removeRun', '', 'trash-2', 'icon flat', r.id, '删除赛事')}</div>
     </div>`,
@@ -607,7 +828,7 @@ function historyPage() {
   )
 }
 async function detail(run) {
-  const records = S?.run === run ? S.records : await db.loadRecords(run.id)
+  const records = S?.run === run ? S.records : await db.loadSummaries(run.id)
   if (getRoute() !== 'result/' + run.id) return
   shown = { run, records }
   roundPage = 0
@@ -619,25 +840,32 @@ function renderDetail() {
   const scroll = window.scrollY
   const actions =
     btn('exportRun', '导出赛事', 'download') +
-    btn('repeat', '同场复赛', 'refresh-ccw') +
+    (r.scheduleVersion === 4 ? btn('repeat', '原阵容再赛', 'refresh-ccw') : '') +
     (active
       ? btn('pauseBatch', S.paused ? '继续' : '暂停', S.paused ? 'play' : 'pause') +
         btn('switch', S.fast ? '实时观战' : '快速模拟', S.fast ? 'eye' : 'zap', 'primary')
       : r.done < r.total
         ? btn('resume', '继续比赛', 'play', 'primary')
         : '')
+  let status = r.done === r.total ? '赛事完成' : '已保存进度'
+  if (active) {
+    const parallel = Math.min(S.pool.limit, r.total - r.done)
+    status = S.paused ? '已暂停' : S.fast ? '快速模拟中' : '实时比赛中'
+    if (S.fast && !S.paused && parallel > 1) status += ' · 最多 ' + parallel + ' 局并行'
+  }
+  const { table, pairs } = standings(r, records)
   const stats = `<div class="panel">
-    <div class="line"><b>${r.done === r.total ? '赛事完成' : active ? (S.paused ? '已暂停' : S.fast ? '快速模拟中' : '实时比赛中') : '已保存进度'}</b>
+    <div class="line"><b>${status}</b>
     <b>${r.done} / ${r.total} 局</b></div>
     <div class="progress"><b style="width:${(r.done * 100) / r.total}%"></b></div>
     ${S?.run === r && S.fault ? `<p class="danger">${esc(S.fault)}</p>` : ''}
-    <p>${r.entries.some((e) => e.id.startsWith('demo') || e.version === '示例') ? '含示例策略 · ' : ''}${r.entries.length} 个策略　·　${r.maps} 张地图　·　种子 ${r.seed}　·　${date(r.time)}</p>
-    ${ranking(r, records)}</div>`
+    <p>${r.entries.some((e) => e.id.startsWith('demo') || e.version === '示例') ? '含示例策略 · ' : ''}${r.entries.length} 个策略　·　${mapLabel(r)}　·　种子 ${r.seed}　·　${date(r.time)}</p>
+    ${ranking(r, table)}</div>`
   page(
     modes[r.mode],
-    r.mode === 'duel' ? '单挑按胜平负计分，平局双方各得半分。' : '名次积分相加，击杀数单独统计。',
+    scoringText(r.mode, r.scheduleVersion ?? 1),
     actions,
-    stats + (r.mode === 'duel' ? matrix(r, records) : '') + '<div class="panel" id="rounds"></div>',
+    stats + (r.mode === 'duel' ? matrix(r, pairs) : '') + '<div class="panel" id="rounds"></div>',
   )
   renderRounds()
   window.scrollTo(0, scroll)
@@ -656,10 +884,10 @@ function renderRounds() {
         (
           a,
           j,
-        ) => `<div class="round"><small>第 ${offset + j + 1} 局</small><span>${a.result[0]?.win ? tag(r.entries[a.result[0].id]) + ' 获胜' : '平局'}</span>
+        ) => `<div class="round"><small>第 ${offset + j + 1} 局</small><span>${outcome(a.result, r.entries)}</span>
       ${r.mode === 'duel' ? `<small>${a.job.slots.map((k) => esc(r.entries[k].name)).join(' vs ')}</small>` : ''}
       <small>${(a.ticks / 60).toFixed(2)} 秒　#${a.job.seed}</small>
-      <div class="actions push">${btn('report', a.errors.length ? '异常 · ' + a.errors.length : '明细', '', a.errors.length ? 'small danger' : 'small', offset + j)}
+      <div class="actions push">${btn('report', a.errorCount ? '异常 · ' + a.errorCount : '明细', '', a.errorCount ? 'small danger' : 'small', offset + j)}
       ${btn('playRound', '回放', 'play', 'small', offset + j)}</div></div>`,
       )
       .join('') +
@@ -668,37 +896,49 @@ function renderRounds() {
   $('rounds').querySelector('[data-act=more]').disabled = roundPage >= count - 1
   fill()
 }
-function report(i) {
-  const { run: r, records } = shown,
-    a = records[i]
+async function report(i) {
+  const r = shown.run
+  const a = await db.readRound(r.id, i)
+  const modern = a.job.version === 4 && !a.job.duel
+  const breakdown = a.result[0].placement !== undefined
+  const rows = a.result.map((t) => {
+    const parts = breakdown
+      ? `<br><small>${t.placement.toFixed(2)} + ${t.combat}${modern ? ' + ' + t.pressure : ''} + ${t.victory}</small>`
+      : ''
+    return `<tr><td>${tag(r.entries[t.id])}</td><td>${t.rank}</td>
+      <td>${(t.ticks / 60).toFixed(2)} 秒</td><td>${t.kills}${modern ? ' / ' + t.pressures : ''}</td>
+      <td><b class="${t.forfeit ? 'danger' : 'lime'}">${t.forfeit ? '异常出局 · ' : ''}${Number(t.points.toFixed(2))}</b>${parts}</td></tr>`
+  })
   openModal(
     '第 ' + (i + 1) + ' 局 · 赛果',
-    `<div class="table"><table><thead><tr><th>策略</th><th>名次</th><th>存活</th><th>击杀</th><th>积分</th></tr></thead><tbody>${a.result.map((t) => `<tr><td>${tag(r.entries[t.id])}</td><td>${t.rank}</td><td>${(t.ticks / 60).toFixed(2)} 秒</td><td>${t.kills}</td><td>${t.points}</td></tr>`).join('')}</tbody></table></div><h3 class="mt">击杀记录</h3>${a.events.map((e) => '<p>' + eventText(e, r.entries) + '</p>').join('') || '<p>本局没有击杀</p>'}${a.errors.map((e) => `<p class="danger">${esc(r.entries[e.id].name)} · 第 ${e.tick} 步 · ${esc(e.message)}</p>`).join('')}`,
+    `<div class="row mb">${outcome(a.result, r.entries)}${modern ? mvp(a.result, r.entries) : ''}</div><div class="table"><table><thead><tr><th>策略</th><th>名次</th><th>存活</th><th>击杀${modern ? ' / 压制' : ''}</th>
+      <th>积分${modern ? '<br>名次 + 击杀 + 压制 + 独胜' : breakdown ? '<br>名次 + 击杀 + 独胜' : ''}</th></tr></thead>
+      <tbody>${rows.join('')}</tbody></table></div><h3 class="mt">关键事件 · 提前 2 秒回看</h3>${(a.timeline || a.events).map((e) => '<div class="line review"><span>' + eventText(e, r.entries) + '</span>' + btn('jump', '回看', 'play', 'flat small', [i, e.tick].join(',')) + '</div>').join('') || '<p>本局没有击杀</p>'}${a.errors.map((e) => `<p class="danger">${esc(r.entries[e.id].name)} · 第 ${e.tick} 步 · ${esc(e.message)}</p>`).join('')}`,
   )
 }
 async function restart(run) {
   if (S && !S.demo && S.run !== run && !S.finished && !confirm('暂停当前比赛并继续此赛事？')) return
-  const records = await db.loadRecords(run.id)
+  const records = shown?.run === run && !S?.fault ? shown.records : await db.loadSummaries(run.id)
   launch(run, records, true)
 }
 function libraryPage() {
   page(
     '策略库',
-    '6.3astra 使用独立编写的参赛策略。标注「示例」的策略来自同一套巡逻算法，型号仅作演示。',
-    btn('brief', '编程说明', 'clipboard') + btn('edit', '导入策略', 'plus', 'primary'),
+    '规则 v4 · 导入时自动按文件名命名。示例只供试跑，正式比赛默认不选。',
+    btn('brief', '模型参赛包', 'clipboard') + btn('edit', '导入策略', 'plus', 'primary'),
     `<div class="drop" id="drop" tabindex="0" role="button" data-act="file">拖入 .js 文件，或点击选择文件</div>
     <div class="cards">${library
       .map(
         (e, i) => `<div class="panel">
       <div class="row"><div class="bot-icon" style="color:${e.color}">${icon('bot')}</div>
-      <div><h3>${esc(e.name)}</h3><small>${esc(e.version)}　·　${isSample(e) ? '示例策略' : e.id === builtins[0].id ? '参赛策略' : '本地策略'}</small></div></div>
+      <div><h3>${esc(e.name)}</h3><small>${esc(e.version)}　·　${isSample(e) ? '示例策略' : eligible(e) ? 'v4 · 已试跑' : '旧版 · 需适配 v4'}</small></div></div>
       <div class="sep"></div><div class="actions">
         ${btn('edit', '查看 / 新版本', 'file-code', 'small', i)}
         ${btn('exportBot', '', 'download', 'flat icon push', i, '导出 .js')}
         ${btn('removeBot', '', 'trash-2', 'flat icon', i, '删除策略')}</div></div>`,
       )
       .join('')}</div>
-        <div class="row mt">${btn('restore', '补回内置策略', 'refresh-ccw', 'flat')}${btn('exportBots', '导出策略库', 'download', 'flat')}${btn('importBots', '导入策略库', 'upload', 'flat')}</div>`,
+        <div class="row mt">${btn('restore', '补回演示策略', 'refresh-ccw', 'flat')}${btn('exportBots', '导出策略库', 'download', 'flat')}${btn('importBots', '导入策略库', 'upload', 'flat')}</div>`,
   )
   $('drop').ondragover = (e) => {
     e.preventDefault()
@@ -737,11 +977,11 @@ async function readScript(f) {
 }
 function editor(i, code = '', name = '') {
   const old = i == null ? null : library[i]
-  const color = old?.color || palette[library.length % 8]
+  const color = old?.color || palette[library.length % palette.length]
   openModal(
     old ? '查看策略 · 另存为新版本' : '导入策略',
-    `<div class="row">${btn('file', '选择 .js 文件', 'upload', 'small')}${btn('copyBrief', '复制编程提示词', 'copy', 'small flat')}</div>
-    <div class="fields"><label>模型型号<input id="botname" maxlength="32" placeholder="如 6.3astra、Sonnet5.5" value="${esc(old?.name || name.slice(0, 32))}"></label>
+    `<div class="row">${btn('file', '选择 .js 文件', 'upload', 'small')}${btn('downloadKit', '下载参赛包', 'download', 'small flat')}${btn('copyBrief', '复制短提示词', 'copy', 'small flat')}</div>
+    <div class="fields"><label>模型型号<input id="botname" maxlength="32" placeholder="默认使用文件名" value="${esc(old?.name || name.slice(0, 32))}"></label>
     <label>版本<input id="version" maxlength="14" value="${esc(old?.version === '示例' ? '1.0' : old?.version || '1.0')}"></label>
     <label>颜色<input type="color" id="color" value="${color}"></label></div>
     <textarea rows="14" id="code" spellcheck="false" aria-label="策略代码" placeholder="粘贴包含 update(state) 的 JavaScript 代码…">${esc(old?.code || code)}</textarea>
@@ -751,17 +991,17 @@ function editor(i, code = '', name = '') {
 async function validate(entry) {
   const w = mkWorker()
   try {
-    await new Promise((ok, bad) => {
+    return await new Promise((ok, bad) => {
       const timer = setTimeout(() => bad(Error('试跑超时，请简化策略')), 10000)
       w.onmessage = ({ data: d }) => {
         clearTimeout(timer)
-        d.error ? bad(Error(d.error)) : ok()
+        d.error ? bad(Error(d.error)) : ok(d)
       }
       w.onerror = (e) => {
         clearTimeout(timer)
         bad(Error(e.message || '无法启动隔离引擎'))
       }
-      w.postMessage({ type: 'check', job: { slots: [0, 1], seed: 9305 }, entries: [entry, samples[0]] })
+      w.postMessage({ type: 'check', entries: [entry] })
     })
   } finally {
     w.terminate()
@@ -780,16 +1020,17 @@ async function save(el) {
   if (library.some((b) => b.name === e.name && b.version === e.version))
     return (err.textContent = '这个名称和版本已存在，请更换版本号以保留原版。')
   el.disabled = true
-  err.textContent = '试跑中…'
+  err.textContent = '正在试跑开局、弹幕、回头弹、道具、缩圈和单挑…'
   try {
-    await validate(e)
+    const test = await validate(e)
     if (!el.isConnected || !modal.open) return
+    e.apiVersion = 4
     const list = [e, ...library]
     await db.saveBots(list)
     library = list
     modal.close()
     libraryPage()
-    toast('已通过试跑并保存')
+    toast(test.warning || '6 个场景通过 · ' + test.calls + ' 次决策 · 已保存')
   } catch (ex) {
     err.textContent = '试跑失败 · ' + ex.message
   } finally {
@@ -819,13 +1060,15 @@ function safeEntries(items) {
 async function importBackup(file, kind) {
   if (file.size > 150 * 1024 * 1024) throw Error('备份文件过大')
   const data = JSON.parse(await file.text())
-  if (data.kind !== kind || data.version !== 1) throw Error('请使用对应的本平台备份文件')
+  if (data.kind !== kind || !(kind === 'run' ? [1, 2, 3, scheduleVersion] : [1]).includes(data.version))
+    throw Error('请使用对应的本平台备份文件')
   const entries = safeEntries(data.entries)
   if (kind === 'bots') {
     const list = library.slice()
     for (const e of entries)
       if (!list.some((b) => b.name === e.name && b.version === e.version)) {
         await validate(e)
+        e.apiVersion = 4
         list.push(e)
       }
     await db.saveBots(list)
@@ -841,35 +1084,17 @@ async function importBackup(file, kind) {
     mode === 'demo' ||
     !Number.isInteger(maps) ||
     maps < 1 ||
-    maps > 100 ||
+    maps > maxMaps ||
     entries.length < 2 ||
-    entries.length > 8 ||
+    entries.length > maxEntrants ||
     !Number.isInteger(seed) ||
     !Array.isArray(records)
   )
     throw Error('无效赛事')
-  const r = db.newRun(mode, entries, maps, seed),
-    jobs = schedule(mode, entries.length, maps, seed)
+  const r = db.newRun(mode, entries, maps, seed, data.version),
+    jobs = db.runJobs(r)
   if (records.length > jobs.length) throw Error('局数超出范围')
-  const safe = records.map((v, i) => {
-    if (typeof v.log !== 'string' || v.log.length > 57600) throw Error('回放记录过长')
-    const log = Uint8Array.from(atob(v.log), (c) => c.charCodeAt(0))
-    const job = jobs[i],
-      ticks = log.length / job.slots.length
-    if (!Number.isInteger(ticks) || ticks < 1 || ticks > 5400 || log.some((n) => n > 17 && n !== 255))
-      throw Error('回放指令无效')
-    const errors = (Array.isArray(v.errors) ? v.errors : [])
-      .slice(0, 96)
-      .filter(
-        (e) =>
-          e && Number.isInteger(e.tick) && job.slots.includes(e.id) && typeof e.message === 'string',
-      )
-      .map((e) => ({ id: e.id, tick: e.tick, message: e.message.slice(0, 200) }))
-    const rec = { version: 1, job, ticks, log, errors },
-      g = replay(rec)(ticks)
-    if (!g.done || g.tick !== ticks) throw Error('不完整的回放')
-    return { ...rec, result: g.result, events: g.events }
-  })
+  const safe = records.map((v, i) => restoreRecord(jobs[i], v))
   await db.putRun(r)
   for (let i = 0; i < safe.length; i++) await db.commit(r, i, safe[i])
   runs.unshift(r)
@@ -878,9 +1103,28 @@ async function importBackup(file, kind) {
 }
 function showBrief() {
   openModal(
-    'AI 编程说明',
-    `<p>将同一份说明发给每个模型，导入它们返回的单文件策略。</p><textarea rows="18" readonly id="prompt">${esc(brief)}</textarea><div class="actions mt">${btn('copyBrief', '复制完整提示词', 'copy', 'primary')}${btn('downloadBrief', '下载说明', 'download')}</div>`,
+    '模型参赛包 · v4',
+    `
+    <p>把同一个 ZIP 和下方这段话一起发给每个模型。收到 .js 文件后，回到策略库导入试跑。</p>
+    <div class="kit-card">
+      <div><h3>tank-arena-v4.zip</h3><small>规则与接口 · 正式引擎 · 离线运行时 · 示例与测试</small></div>
+      ${btn('downloadKit', '下载 ZIP', 'download', 'primary')}
+    </div>
+    <div class="line mt"><h3>发给模型的提示词</h3>${btn('copyBrief', '复制短提示词', 'copy', 'small')}</div>
+    <textarea rows="8" readonly id="prompt">${esc(instructions.trim())}</textarea>
+    <details class="rules"><summary>查看包内完整规则和 JS 接口</summary>
+      <textarea rows="14" readonly aria-label="完整规则">${esc(brief)}</textarea>
+      <div class="actions mt">${btn('copyRules', '复制完整规则', 'copy', 'small')}${btn('downloadBrief', '下载 AI.md', 'download', 'small')}</div>
+    </details>
+  `,
   )
+}
+async function downloadKit() {
+  const { default: url } = await import('../output/v4/tank-arena-v4.zip?url&inline')
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'tank-arena-v4.zip'
+  link.click()
 }
 async function action(el) {
   const a = el.dataset.act,
@@ -904,12 +1148,21 @@ async function action(el) {
       await begin(el)
       break
     case 'clear':
-    case 'all':
+    case 'examples':
+    case 'all': {
+      let count = 0
       $('setup')
         .querySelectorAll('[name=pick]')
-        .forEach((c, i) => (c.checked = a === 'all' && i < 8))
+        .forEach(
+          (c, i) =>
+            (c.checked =
+              a !== 'clear' &&
+              (a === 'examples' ? isSample : eligible)(setupState.rosterList[i]) &&
+              count++ < maxEntrants),
+        )
       estimate()
       break
+    }
     case 'toggle':
       toggle()
       break
@@ -950,7 +1203,7 @@ async function action(el) {
       break
     }
     case 'instant':
-      playRecord(S.run, S.records, S.index)
+      await playRecord(S.run, S.records, S.index)
       break
     case 'exitReplay':
       navigate(playing.run.mode === 'demo' ? 'watch' : 'result/' + playing.run.id)
@@ -979,11 +1232,17 @@ async function action(el) {
       roundPage++
       renderRounds()
       break
+    case 'jump': {
+      const [i, t] = v.split(',').map(Number)
+      modal.close()
+      await playRecord(shown.run, shown.records, i, Math.max(0, t - 120))
+      break
+    }
     case 'report':
-      report(+v)
+      await report(+v)
       break
     case 'playRound':
-      playRecord(shown.run, shown.records, +v)
+      await playRecord(shown.run, shown.records, +v)
       break
     case 'resume':
       await restart(shown.run)
@@ -997,7 +1256,6 @@ async function action(el) {
       $('setup')
         .querySelectorAll('[name=pick]')
         .forEach((c, i) => (c.checked = i < r.entries.length))
-      $('seed').value = r.seed
       $('mapcount').value = r.maps
       $('maps').value = [3, 10, 50].includes(r.maps) ? r.maps : 0
       estimate()
@@ -1033,12 +1291,7 @@ async function action(el) {
       }
       break
     case 'restore':
-      library = [
-        ...library,
-        ...builtins.filter(
-          (e) => !library.some((b) => b.id === e.id || (b.name === e.name && b.version === e.version)),
-        ),
-      ]
+      library = installModels(library, builtins)
       await db.saveBots(library)
       libraryPage()
       break
@@ -1056,28 +1309,45 @@ async function action(el) {
       break
     case 'exportRun': {
       const { run, records } = shown
-      const logs = records.map((r) => ({ log: btoa(String.fromCharCode(...r.log)), errors: r.errors }))
-      download(
-        'arena-' + run.seed + '.arena.json',
-        JSON.stringify({
-          kind: 'run',
-          version: 1,
-          entries: run.entries,
-          maps: run.maps,
-          mode: run.mode,
-          seed: run.seed,
-          records: logs,
-        }),
-      )
+      const header = JSON.stringify({
+        kind: 'run',
+        version: run.scheduleVersion ?? 1,
+        entries: run.entries,
+        maps: run.maps,
+        mode: run.mode,
+        seed: run.seed,
+      })
+      // Freeze the committed prefix at click time, even if simulation continues.
+      const end = records.length
+      const parts = [header.slice(0, -1) + ',"records":[']
+      let count = 0
+      for await (const batch of db.recordBatches(run.id, end)) {
+        const logs = batch.records.map((r) => ({
+          log: btoa(String.fromCharCode(...r.log)),
+          errors: r.errors,
+        }))
+        if (count) parts.push(',')
+        parts.push(new Blob([JSON.stringify(logs).slice(1, -1)]))
+        count += logs.length
+      }
+      if (count !== end) throw Error('赛事记录不完整，无法导出')
+      download('arena-' + run.seed + '.arena.json', new Blob([...parts, ']}']))
       toast('已导出，文件包含参赛策略源码')
       break
     }
     case 'brief':
       showBrief()
       break
-    case 'copyBrief':
+    case 'downloadKit':
+      await downloadKit()
+      break
+    case 'copyRules':
       await navigator.clipboard.writeText(brief)
-      toast('已复制 AI 编程提示词')
+      toast('已复制完整规则')
+      break
+    case 'copyBrief':
+      await navigator.clipboard.writeText(instructions.trim())
+      toast('已复制短提示词，请和 ZIP 一起发送')
       break
     case 'downloadBrief':
       download('AI.md', brief)

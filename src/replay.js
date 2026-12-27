@@ -1,6 +1,6 @@
-import { createGame, step } from './engine.js'
+import { createGame, step, RULES, arenaRules } from './engine.js'
 export function replay(record) {
-  if (record.version !== 1) throw Error('此版本的回放暂不兼容')
+  if (record.version !== (record.job?.version === 4 ? 2 : 1)) throw Error('此版本的回放暂不兼容')
   let g = createGame(record.job)
   const n = g.tanks.length
   return (frame) => {
@@ -12,4 +12,31 @@ export function replay(record) {
     }
     return g
   }
+}
+
+// Ignore scores and event lists supplied by backups. Rebuild them from the
+// original versioned schedule and validated action bytes.
+export function restoreRecord(job, v) {
+  const maxLength =
+    4 * Math.ceil(((job.version === 4 ? arenaRules.limit : RULES.limit) * job.slots.length) / 3)
+  if (typeof v.log !== 'string' || v.log.length > maxLength) throw Error('回放记录过长')
+  const log = Uint8Array.from(atob(v.log), (c) => c.charCodeAt(0))
+  const ticks = log.length / job.slots.length
+  if (
+    !Number.isInteger(ticks) ||
+    ticks < 1 ||
+    ticks > (job.version === 4 ? arenaRules.limit : RULES.limit) ||
+    log.some((n) => n > (job.version === 4 ? 35 : 17) && n !== 255)
+  )
+    throw Error('回放指令无效')
+  const errors = (Array.isArray(v.errors) ? v.errors : [])
+    .slice(0, 96)
+    .filter(
+      (e) => e && Number.isInteger(e.tick) && job.slots.includes(e.id) && typeof e.message === 'string',
+    )
+    .map((e) => ({ id: e.id, tick: e.tick, message: e.message.slice(0, 200) }))
+  const rec = { version: job.version === 4 ? 2 : 1, job, ticks, log, errors },
+    g = replay(rec)(ticks)
+  if (!g.done || g.tick !== ticks) throw Error('不完整的回放')
+  return { ...rec, result: g.result, events: g.events, timeline: g.timeline }
 }

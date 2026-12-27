@@ -1,3 +1,7 @@
+import { zoneRules, chooseSpawns, buildZones, updateZone, outside } from './zone.js'
+import { itemRules, collect, updateItems, useItem, mineIntercept, resolveMines } from './items.js'
+import { arenaScore, observeThreat, checkThreat, settlePressure } from './scoring.js'
+
 // Deterministic model. No browser, wall-clock, or renderer dependencies.
 export const RULES = Object.freeze({
   width: 960,
@@ -17,6 +21,13 @@ export const RULES = Object.freeze({
   hz: 60,
   limit: 5400,
 })
+export const arenaRules = Object.freeze({
+  ...RULES,
+  ...zoneRules,
+  ...itemRules,
+  bounces: 5,
+  limit: zoneRules.closeTick + zoneRules.outsideLimit,
+})
 const R = RULES,
   C = 16,
   rows = 9,
@@ -35,7 +46,42 @@ function shuffle(a, random) {
   }
   return a
 }
-export function schedule(mode, n, maps, seed) {
+// Backups use the schedule version to reconstruct both maps and scoring.
+export const scheduleVersion = 4
+export const usesBalancedScoring = (version) => version >= 3
+export function schedule(mode, n, maps, seed, version = scheduleVersion) {
+  if (version === 1) return legacySchedule(mode, n, maps, seed)
+  if (version !== 2 && version !== 3 && version !== scheduleVersion) throw Error('不支持的赛程版本')
+  const random = rng(seed)
+  const players = Array.from({ length: n }, (_, i) => i)
+  const jobs = []
+  function add(slots) {
+    // The full-period RNG and odd multiplier keep map seeds distinct and
+    // separate the maze generator's sequence from the schedule's sequence.
+    const key = Math.imul(random() * 4294967296, 2654435761) >>> 0
+    jobs.push({
+      seed: key,
+      slots: shuffle(slots, random),
+      map: jobs.length,
+      duel: mode === 'duel',
+      randomSpawn: true,
+      ...(version >= 4 ? { version, mode } : {}),
+      balancedScoring: usesBalancedScoring(version),
+    })
+  }
+  for (let i = 0; i < maps; i++) {
+    if (mode !== 'duel') add(players.slice())
+    else {
+      const pairs = []
+      for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) pairs.push([a, b])
+      for (const pair of shuffle(pairs, random)) add(pair)
+    }
+  }
+  return jobs
+}
+
+// Version 1 saves depend on the original slot rotation and inward-facing spawns.
+function legacySchedule(mode, n, maps, seed) {
   const jobs = []
   for (let m = 0; m < maps; m++) {
     const key = (seed + Math.imul(m, 2654435761)) >>> 0
@@ -60,7 +106,7 @@ export function schedule(mode, n, maps, seed) {
   }
   return jobs
 }
-export function maze(seed, count) {
+export function maze(seed, count, randomSpawn = false, modern = false) {
   const rand = rng(seed),
     edges = [],
     walls = [],
@@ -80,7 +126,7 @@ export function maze(seed, count) {
     const l = find(a),
       r = find(b)
     if (l !== r) root[l] = r
-    else if (rand() < 0.72) walls.push(w)
+    else if (rand() < (modern ? 0.65 : 0.72)) walls.push(w)
   }
   const W = R.width,
     H = R.height
@@ -89,6 +135,15 @@ export function maze(seed, count) {
     x: (i % C) * 60 + 30,
     y: Math.floor(i / C) * 60 + 30,
   }))
+  if (modern) {
+    const spawn = chooseSpawns(shuffle(cells, rng(seed ^ 0x653311)), walls, count, rng(seed ^ 0x7a917))
+    return spawn ? { walls, spawn } : null
+  }
+  if (randomSpawn) {
+    const spawn = shuffle(cells, rand).slice(0, count)
+    for (const tank of spawn) tank.angle = rand() * 2 * Math.PI - Math.PI
+    return { walls, spawn }
+  }
   const spawn = [cells[Math.floor(rand() * N)]]
   while (spawn.length < count) {
     let best = 0,
@@ -124,7 +179,15 @@ function nearby(walls) {
   return grid
 }
 const at = (g, x, y) => g.grid[clamp(Math.floor(y / 60), 0, 8) * C + clamp(Math.floor(x / 60), 0, 15)]
-export function createGame(job, layout = maze(job.seed, job.slots.length)) {
+function layoutFor(job) {
+  if (job.version !== 4) return maze(job.seed, job.slots.length, job.randomSpawn)
+  for (let i = 0; i < 64; i++) {
+    const layout = maze((job.seed + Math.imul(i, 0x7533fe1d)) >>> 0, job.slots.length, true, true)
+    if (layout) return layout
+  }
+  throw Error('无法生成合规出生点')
+}
+export function createGame(job, layout = layoutFor(job)) {
   const { walls, spawn } = layout
   const tanks = job.slots.map((id, i) => ({
     ...spawn[i],
@@ -136,8 +199,19 @@ export function createGame(job, layout = maze(job.seed, job.slots.length)) {
     ammo: 5,
     kills: 0,
     death: 0,
+    ...(job.version === 4
+      ? {
+          outsideTicks: 0,
+          item: null,
+          rapidUntil: 0,
+          superReady: false,
+          pressures: 0,
+          move: 0,
+          lastShot: -100,
+        }
+      : {}),
   }))
-  return {
+  const g = {
     job,
     walls,
     grid: nearby(walls),
@@ -148,8 +222,64 @@ export function createGame(job, layout = maze(job.seed, job.slots.length)) {
     done: false,
     nextBullet: 0,
   }
+  if (job.version === 4) {
+    Object.assign(g, buildZones(walls, rng(job.seed ^ 0x75652)), {
+      dropRandom: rng(job.seed ^ 0xc557ae),
+      drop: null,
+      pickups: [],
+      mines: [],
+      nextMine: 0,
+      timeline: [],
+      fx: [],
+      threats: new Map(),
+      pressClaims: new Map(),
+      pressHistory: new Map(),
+    })
+    updateZone(g)
+  }
+  return g
 }
 export function snapshot(g) {
+  if (g.zone)
+    return {
+      tick: g.tick,
+      zone: g.zone,
+      drop: g.drop,
+      pickups: g.pickups,
+      mines: g.mines,
+      bullets: g.bullets,
+      tanks: g.tanks.map(
+        ({
+          id,
+          x,
+          y,
+          angle,
+          vx,
+          vy,
+          alive,
+          item,
+          rapidUntil,
+          superReady,
+          outsideTicks,
+          cooldown,
+          ammo,
+        }) => ({
+          id,
+          x,
+          y,
+          angle,
+          vx,
+          vy,
+          alive,
+          item,
+          rapidUntil,
+          superReady,
+          outsideTicks,
+          cooldown,
+          ammo,
+        }),
+      ),
+    }
   return {
     tick: g.tick,
     tanks: g.tanks.map(({ id, x, y, angle, vx, vy, alive }) => ({ id, x, y, angle, vx, vy, alive })),
@@ -169,8 +299,8 @@ function pushWalls(g, t) {
   }
 }
 // Input byte: ternary movement + ternary turn + fire. 4 = idle, 255 = forfeit.
-export function pack(move, turn, fire) {
-  return move + 1 + (turn + 1) * 3 + (fire ? 9 : 0)
+export function pack(move, turn, fire, use = false) {
+  return move + 1 + (turn + 1) * 3 + (fire ? 9 : 0) + (use ? 18 : 0)
 }
 function moveAll(g, actions) {
   const ts = g.tanks
@@ -180,8 +310,12 @@ function moveAll(g, actions) {
     if (!t.alive) continue
     t.px = t.x
     t.py = t.y
-    if (t.cooldown) t.cooldown--
+    if (!g.zone && t.cooldown) t.cooldown--
     if (a === 255) continue
+    if (g.zone) {
+      t.move = (a % 3) - 1
+      if (a >= 18) useItem(g, t)
+    }
     t.angle += ((Math.floor((a % 9) / 3) - 1) * R.turn) / 60
     t.angle = Math.atan2(Math.sin(t.angle), Math.cos(t.angle))
     const v = [-R.reverse, 0, R.speed][a % 3] / 60
@@ -228,9 +362,10 @@ function moveAll(g, actions) {
     if (!t.alive) continue
     t.vx = (t.x - t.px) * 60
     t.vy = (t.y - t.py) * 60
-    if (a >= 9 && a <= 17 && !t.cooldown && t.ammo) {
+    if (a !== 255 && a % 18 >= 9 && !t.cooldown && t.ammo && (!g.zone || g.tick >= arenaRules.fireFrom)) {
       t.ammo--
-      t.cooldown = R.cooldown
+      t.cooldown = t.rapidUntil > g.tick ? arenaRules.rapidCooldown : R.cooldown
+      if (g.zone) t.lastShot = g.tick + 1
       const dx = Math.cos(t.angle),
         dy = Math.sin(t.angle)
       // Start inside hull, before any wall, so a flush shot cannot jump a wall.
@@ -243,7 +378,14 @@ function moveAll(g, actions) {
         vy: dy * R.bulletSpeed,
         ttl: R.lifetime,
         bounces: 0,
+        ...(g.zone
+          ? {
+              super: t.superReady,
+              remaining: t.superReady ? arenaRules.superBounces : arenaRules.bounces,
+            }
+          : {}),
       })
+      if (g.zone) t.superReady = false
     }
   }
 }
@@ -309,10 +451,16 @@ function fly(g, p) {
         victim = tank
       }
     }
+    if (g.zone && g.mines.length && mineIntercept(g, p, dt)) return false
     p.x += vx * dt
     p.y += vy * dt
     if (victim) return victim
     if (first > remain) break
+    if (g.zone) {
+      g.fx.push({ tick: g.tick, x: p.x, y: p.y, owner: p.owner, super: p.super })
+      if (!p.remaining) return false
+      p.remaining--
+    }
     remain -= dt
     if (nx * nx + ny * ny > 1.001) {
       p.vx = -vx
@@ -333,47 +481,90 @@ export function step(g, actions) {
     ts = g.tanks
   for (let i = 0; i < ts.length; i++) if (ts[i].alive && actions[i] === 255) dead.set(ts[i], null)
   const left = []
+  const removed = g.zone ? new Map() : null
   for (const p of g.bullets) {
+    if (g.zone) observeThreat(g, p)
     const hit = fly(g, p)
     p.ttl--
     if (hit && !dead.has(hit)) dead.set(hit, p)
-    if (hit || !p.ttl) ts.find((t) => t.id === p.owner).ammo++
+    const gone = hit !== undefined || p.ttl === 0
+    if (g.zone) {
+      checkThreat(g, p, gone, dead)
+      if (gone) removed.set(p.id, !!hit)
+    }
+    if (gone) ts.find((t) => t.id === p.owner).ammo++
     else left.push(p)
   }
   g.bullets = left
+  if (g.zone) {
+    resolveMines(g, dead)
+    for (const t of ts)
+      if (t.alive && !dead.has(t)) {
+        t.outsideTicks = outside(g, t) ? t.outsideTicks + 1 : 0
+        if (t.outsideTicks >= arenaRules.outsideLimit)
+          dead.set(t, { cause: 'outside', owner: null, bounces: 0 })
+      }
+  }
   for (const [t, p] of dead) {
     t.alive = false
     t.death = g.tick
-    if (p && p.owner !== t.id) ts.find((a) => a.id === p.owner).kills++
+    if (!p) t.forfeit = true
+    if (p && p.owner !== null && p.owner !== t.id) ts.find((a) => a.id === p.owner).kills++
     g.events.push({
       tick: g.tick,
       target: t.id,
       by: p?.owner ?? null,
+      ...(g.zone ? { type: 'death', cause: p?.cause ?? (p ? 'bullet' : 'fault'), bullet: p?.id } : {}),
       bounces: p?.bounces || 0,
       x: t.x,
       y: t.y,
     })
   }
+  if (g.zone) {
+    if (dead.size) g.timeline.push(...g.events.slice(-dead.size))
+    g.done = ts.filter((t) => t.alive).length <= 1 || g.tick >= arenaRules.limit
+    collect(g)
+    settlePressure(g, removed, g.done)
+    g.fx = g.fx.filter((e) => g.tick - e.tick < 10)
+    if (g.done) g.result = arenaScore(ts, g.tick, g.job.duel)
+    else {
+      for (const t of ts) if (t.cooldown) t.cooldown--
+      updateZone(g)
+      updateItems(g)
+    }
+    return
+  }
   if (g.tick >= R.limit || (dead.size && ts.filter((t) => t.alive).length <= 1)) {
     g.done = true
-    g.result = score(ts, g.tick, g.job.duel)
+    g.result = score(ts, g.tick, g.job.duel, !!g.job.balancedScoring)
   }
 }
-export function score(ts, tick, duel) {
+export function score(ts, tick, duel, balanced = true) {
+  // Only a duel needs to break a same-tick tie in favour of a valid finish.
+  const finish = (t) => (t.death || Infinity) - (balanced && duel && t.forfeit ? 0.5 : 0)
   return ts
     .map((t) => {
-      const end = t.death || Infinity,
-        above = ts.filter((u) => (u.death || Infinity) > end).length
-      const ties = ts.filter((u) => t.death === u.death).length
+      const end = finish(t),
+        above = ts.filter((u) => finish(u) > end).length
+      const ties = ts.filter((u) => end === finish(u)).length
       const rank = 1 + above + (ties - 1) / 2
-      return {
+      const row = {
         id: t.id,
         rank,
-        points: ts.length + (duel ? 0 : 1) - rank,
         kills: t.kills,
         ticks: t.death || tick,
-        win: rank === 1,
+        win: rank === 1 && !(balanced && t.forfeit),
       }
+      if (!balanced) return { ...row, points: ts.length + (duel ? 0 : 1) - rank }
+      row.forfeit = !!t.forfeit
+      if (duel) return { ...row, points: row.forfeit ? 0 : 100 * (2 - rank) }
+
+      // Average rank gives half credit for every opponent tied on survival.
+      // A runtime failure already eliminates the tank. Don't erase prior performance.
+      const placement = (60 * (ts.length - rank)) / (ts.length - 1)
+      const combat = Math.min(2, t.kills) * 10
+      const victory = row.win ? 20 : 0
+      return { ...row, placement, combat, victory, points: placement + combat + victory }
     })
     .sort((a, b) => a.rank - b.rank)
 }

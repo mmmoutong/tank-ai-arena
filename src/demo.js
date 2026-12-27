@@ -1,14 +1,6 @@
-// All sample entrants run under the same limits as imported files.
-export const palette = [
-  '#74f5b4',
-  '#ff9169',
-  '#6eb8ff',
-  '#ff80c0',
-  '#ffdc69',
-  '#bb9bff',
-  '#57e6f5',
-  '#e8ede8',
-]
+import {palette} from './palette.js'
+export {palette}
+// Legacy fixture for identifying original samples during migration.
 const src = `
 
 // 迷宫巡逻。每隔数帧用广度优先搜索追踪对手，近距离躲避来弹。

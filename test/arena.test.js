@@ -4,7 +4,8 @@ import { createGame, pack, step, maze, score, schedule, snapshot } from '../src/
 import { Match, loadVM, Bot, config } from '../src/runtime.js'
 import { samples } from '../src/demo.js'
 import { replay } from '../src/replay.js'
-import { stats } from '../src/db.js'
+import { newRun, runJobs, stats } from '../src/db.js'
+import { maxEntrants } from '../src/roster.js'
 const vm = await loadVM()
 const still = pack(0, 0, false),
   shoot = pack(0, 0, true)
@@ -49,10 +50,46 @@ test('同一个种子布局可重现，每张地图的全部格子连通，出�
     assert.equal(seen.size, 144)
   }
 })
-test('赛程轮换让每份代码遍历每个出生点，单挑交换对手位置', () => {
-  for (let n = 2; n <= 8; n++) {
-    const jobs = schedule('cup', n, 3, 42),
-      duels = schedule('duel', n, 3, 42)
+test('混战每局换图，单挑每对交手次数相同且不复用地图', () => {
+  for (let n = 2; n <= maxEntrants; n++) {
+    for (const mode of ['watch', 'cup', 'duel']) {
+      const jobs = schedule(mode, n, 3, 42)
+      const count = mode === 'duel' ? n * (n - 1) / 2 : 1
+      assert.equal(jobs.length, 3 * count)
+      assert.equal(new Set(jobs.map((j) => j.seed)).size, jobs.length)
+      assert.deepEqual(jobs, schedule(mode, n, 3, 42))
+      assert.notDeepEqual(jobs, schedule(mode, n, 3, 43))
+      for (let i = 0; i < jobs.length; i += count) {
+        const pairs = jobs.slice(i, i + count).map((j) => [...j.slots].sort().join())
+        assert.equal(new Set(pairs).size, count)
+      }
+    }
+  }
+})
+test('十车随机开局使用不同迷宫，出生格不重叠，朝向随机且可以复现', () => {
+  const run = newRun('cup', Array.from({ length: 10 }), 100, 42)
+  const jobs = runJobs(run)
+  assert.equal(run.total, 100)
+  assert.deepEqual(jobs, runJobs(JSON.parse(JSON.stringify(run))))
+  const layouts = new Set()
+  for (const job of jobs) {
+    const { walls, tanks } = createGame(job)
+    layouts.add(JSON.stringify(walls.slice().sort()))
+    assert.equal(new Set(tanks.map((t) => t.x + ',' + t.y)).size, 10)
+    assert.ok(tanks.some((t) => t.angle !== Math.atan2(270 - t.y, 480 - t.x)))
+    assert.deepEqual(tanks, createGame(job).tanks)
+  }
+  assert.equal(layouts.size, 100)
+})
+test('旧版赛事仍能按原来的出生点轮换和朝向续跑', () => {
+  for (let n = 2; n <= maxEntrants; n++) {
+    const old = { entries: Array.from({ length: n }), maps: 3, seed: 42 }
+    const jobs = runJobs({ ...old, mode: 'cup' }),
+      duels = runJobs({ ...old, mode: 'duel' })
+    assert.deepEqual(jobs, schedule('cup', n, 3, 42, 1))
+    assert.equal(jobs[0].seed, 42)
+    for (const t of createGame(jobs[0]).tanks)
+      assert.equal(t.angle, Math.atan2(270 - t.y, 480 - t.x))
     assert.equal(jobs.length, n * 3)
     assert.equal(duels.length, 3 * n * (n - 1))
     for (let i = 0; i < n; i++)
@@ -119,9 +156,9 @@ test('冷却 18 步，最多 5 发，600 步到期归还额度', () => {
   advance(g)
   assert.equal(g.tanks[0].ammo, 1)
 })
-test('超时并列和中途并列积分守恒，2 人混战和单挑使用各自计分表', () => {
+test('旧版超时并列和中途并列积分守恒，2 人混战和单挑使用各自计分表', () => {
   const ts = [0, 0, 120, 120, 100, 90, 30, 20].map((death, id) => ({ death, id, kills: 0 }))
-  const result = score(ts, 5400, false)
+  const result = score(ts, 5400, false, false)
   assert.deepEqual(
     result.map((t) => t.points),
     [7.5, 7.5, 5.5, 5.5, 4, 3, 2, 1],
@@ -135,7 +172,7 @@ test('超时并列和中途并列积分守恒，2 人混战和单挑使用各自
   assert.equal(g.tick, 5400)
   assert.equal(g.done, true)
   assert.equal(g.result[0].points, 0.5)
-  assert.equal(score(g.tanks, g.tick, false)[0].points, 1.5)
+  assert.equal(score(g.tanks, g.tick, false, false)[0].points, 1.5)
   assert.deepEqual(stats(samples.slice(0, 2), [g.result]).pairs[1][0], [0, 1, 0])
 })
 test('局内记忆独立，每步 60 Hz，同步快照不会被策略改写', () => {
@@ -147,7 +184,7 @@ test('局内记忆独立，每步 60 Hz，同步快照不会被策略改写', ()
     }`,
   }))
   for (let k = 0; k < 2; k++) {
-    const m = new Match(vm, schedule('cup', 8, 1, 24)[0], entries)
+    const m = new Match(vm, schedule('cup', 8, 1, 24, 3)[0], entries)
     for (let i = 0; i < 60; i++) m.advance()
     assert.deepEqual(m.errors, [])
     assert.equal(m.record().log.length, 480)
@@ -186,7 +223,7 @@ test('合法指令重置连续错误次数', () => {
 })
 test('策略复赛、回放、向后跳转结果一致', () => {
   const run = () => {
-    const m = new Match(vm, schedule('cup', 8, 1, 6825)[0], samples)
+    const m = new Match(vm, schedule('cup', 8, 1, 6825, 3)[0], samples)
     while (!m.g.done) m.advance()
     const r = m.record()
     m.close()

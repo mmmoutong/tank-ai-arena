@@ -1,54 +1,83 @@
 const style = 0
 
-// 迷宫巡逻。每隔数帧用广度优先搜索追踪对手，近距离躲避来弹。
-let adj, goal, age=0, blocked=0, escape=0, sign=1
+// 竞技场示例。按通路距离追击，提前抢占补给落点，车头瞄准预计交会点。
+let adj, walls, plan, stuck=0, reverse=0, flank=0, side=1
 const cell=t=>Math.floor(t.x/60)+16*Math.floor(t.y/60)
-function init({walls}){
+const center=k=>({x:k%16*60+30,y:Math.floor(k/16)*60+30})
+function init(c){
+  walls=c.walls
   adj=Array.from({length:144},(_,i)=>[i-16,i+1,i+16,i-1].filter(j=>j>=0&&j<144&&Math.abs(i%16-j%16)<=1))
-  for(const [x,y,u,v] of walls){
+  for(const [x,y,u] of walls){
     if(x%60||y%60)continue
     const i=x/60+y/60*16,j=i-(x===u?1:16)
     adj[i]=adj[i].filter(a=>a!==j);adj[j]=adj[j].filter(a=>a!==i)
   }
 }
-function update({me:m,tanks,bullets,tick}){
-  const others=tanks.filter(t=>t.alive&&t.id!==m.id)
-  const dist=t=>(t.x-m.x)**2+(t.y-m.y)**2
-  const e=others.sort((a,b)=>dist(a)-dist(b))[0]
-  if(!e)return {move:0,turn:0,fire:false}
-  const here=cell(m),target=cell(e)
-  if(!goal||age--<=0||goal.start!==here){
-    const q=[here],parent=[];parent[here]=-1
-    for(let i=0;i<q.length&&parent[target]===undefined;i++)
-      for(const v of adj[q[i]])if(parent[v]===undefined){parent[v]=q[i];q.push(v)}
+function sight(a,b){
+  for(const [x,y,u,v] of walls){
+    const t=x===u?(x-a.x)/(b.x-a.x):(y-a.y)/(b.y-a.y)
+    if(!(t>0&&t<1))continue
+    const z=x===u?a.y+(b.y-a.y)*t:a.x+(b.x-a.x)*t
+    if(x===u?z>=y-6&&z<=v+6:z>=x-6&&z<=u+6)return false
+  }
+  return true
+}
+function update({me:m,tanks,bullets,tick,zone,drop,pickups,mines}){
+  const here=cell(m), dist=t=>(t.x-m.x)**2+(t.y-m.y)**2
+  if(!plan||plan.here!==here||tick>=plan.until||!tanks.some(t=>t.id===plan.enemy&&t.alive)){
+    const q=[here],parent=[],len=[]
+    parent[here]=-1;len[here]=0
+    for(let i=0;i<q.length;i++)for(const v of adj[q[i]])if(parent[v]===undefined){
+      parent[v]=q[i];len[v]=len[q[i]]+1;q.push(v)
+    }
+    const enemies=tanks.filter(t=>t.alive&&t.id!==m.id)
+    const cost=t=>len[cell(t)]+Math.sqrt(dist(t))/160
+    enemies.sort((a,b)=>cost(a)-cost(b))
+    const e=enemies.find(t=>dist(t)<330*330&&sight(m,t))
+    const enemy=e||enemies[0]
+    if(!enemy)return {move:0,turn:0,fire:false,useItem:false}
+    let target=cell(enemy)
+    const boxes=pickups.concat(drop?[drop]:[]).sort((a,b)=>cost(a)-cost(b))
+    if(!m.item&&boxes.length&&len[cell(boxes[0])]<6+style%3)target=cell(boxes[0])
+    const safe=zone.nextCells.length&&zone.nextTick-tick<320?zone.nextCells:zone.cells
+    const retreat=safe.length&&!safe.includes(here)
+    if(retreat||safe.length&&!safe.includes(target)&&len[target]>3){
+      target=q.find(k=>safe.includes(k))
+    }
     let k=target
-    while(k!==here&&parent[k]!==here&&parent[k]!==undefined)k=parent[k]
-    goal={start:here,x:k%16*60+30,y:Math.floor(k/16)*60+30}
-    age=10+style
+    while(k!==here&&parent[k]!==here)k=parent[k]
+    const p=center(k), c=center(here)
+    // Align before rounding a corner.
+    if(k!==here&&Math.abs(k-here)===1&&Math.abs(c.y-m.y)>13)p.x=c.x
+    if(k!==here&&Math.abs(k-here)===16&&Math.abs(c.x-m.x)>13)p.y=c.y
+    plan={here,enemy:enemy.id,direct:e&&!retreat,goal:p,until:tick+7+style%4}
   }
-  let direct=here===target||adj[here].includes(target)
-  // Aim down straight passages.
-  if(Math.abs(e.x-m.x)<19||Math.abs(e.y-m.y)<19){
-    let k=here,inc=Math.abs(e.x-m.x)<19?Math.sign(target-here)*16:Math.sign(target-here)
-    for(let i=0;i<16&&adj[k].includes(k+inc);i++){k+=inc;if(k===target){direct=true;break}}
+  const e=tanks.find(t=>t.id===plan.enemy), d=Math.sqrt(dist(e))
+  const lead=Math.min(.65,d/240)*(.62+style%4*.13)
+  const point=plan.direct?{x:e.x+lead*e.vx,y:e.y+lead*e.vy}:plan.goal
+  const a=Math.atan2(point.y-m.y,point.x-m.x)-m.angle
+  const diff=Math.atan2(Math.sin(a),Math.cos(a))
+  let move=Math.abs(diff)<.94?1:0,turn=Math.abs(diff)<.031?0:Math.sign(diff)
+  let fire=!!plan.direct&&Math.abs(diff)<.076+10/(d+20)
+  if(plan.direct&&d<145+style*8&&Math.abs(diff)<1.2)move=-1
+  if(plan.direct&&m.cooldown===17&&d>89){
+    flank=26+style%6
+    side=Math.sin(m.angle-Math.atan2(e.y-m.y,e.x-m.x))>0?1:-1
   }
-  const lead=Math.min(.38,Math.sqrt(dist(e))/240)*((style%4)*.23)
-  let dx=direct?e.x+lead*e.vx-m.x:goal.x-m.x,dy=direct?e.y+lead*e.vy-m.y:goal.y-m.y
-  let a=Math.atan2(dy,dx)-m.angle
-  let diff=Math.atan2(Math.sin(a),Math.cos(a))
-  let move=Math.abs(diff)<1.25?1:0,turn=Math.abs(diff)<.035?0:Math.sign(diff)
-  let fire=direct&&Math.abs(diff)<.12&&m.ammo>0
-  if(!direct&&Math.random()<.002*(style+1))fire=true
-  if(!direct&&Math.abs(m.vx)+Math.abs(m.vy)<1&&move)blocked++;else blocked=0
-  if(blocked>5){escape=14;sign=Math.random()<.5?-1:1}
-  if(escape>0){escape--;move=-1;turn=sign;fire=false}
+  if(flank){flank--;move=1;turn=side;fire=false}
+  if(!plan.direct&&d<180&&tick%83===style*6&&m.ammo>3&&Math.abs(diff)<.32)fire=true
+  if(move&&Math.abs(m.vx)+Math.abs(m.vy)<2)stuck++;else stuck=0
+  if(stuck>5){reverse=13;stuck=0;plan=null}
+  if(reverse){reverse--;move=-1;turn=style%2?1:-1;fire=false}
   for(const p of bullets){
     if(p.owner===m.id&&!p.bounces)continue
     const x=p.x-m.x,y=p.y-m.y,t=-(x*p.vx+y*p.vy)/57600
-    if(t>0&&t<.25+style*.018&&(x+t*p.vx)**2+(y+t*p.vy)**2<400){
+    if(!flank&&t>0&&t<.34+style*.012&&(x+t*p.vx)**2+(y+t*p.vy)**2<490){
       move=((x+t*p.vx)*Math.cos(m.angle)+(y+t*p.vy)*Math.sin(m.angle)>0)?-1:1
+      if(!fire)turn=style%2?1:-1
       break
     }
   }
-  return {move,turn,fire}
+  if(mines.some(b=>b.explodeTick!==null&&dist(b)<1600))move=1
+  return {move,turn,fire,useItem:m.item==='rapid'?d<240:m.item==='mine'?d<260:!!m.item}
 }
