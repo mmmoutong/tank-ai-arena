@@ -1,7 +1,21 @@
+import { modelLimit, maxActivations } from './model-limits.js'
+
 // Each worker still receives an entire, unmodified job. Only the current
 // round is visible to the UI and eligible for the next sequential commit.
 export function workerLimit({ hardwareConcurrency = 2, deviceMemory } = {}) {
   return Math.max(1, Math.min(deviceMemory <= 4 ? 2 : 6, hardwareConcurrency - 1))
+}
+
+export function arenaLimit(device, entries) {
+  const normal = workerLimit(device)
+  const weights = new Map(entries.filter((e) => e.kind === 'onnx').map((e) => [e.hash, e.info]))
+  if (!weights.size) return normal
+  const cost = [...weights.values()].reduce(
+    (sum, v) => sum + (v?.bytes ?? modelLimit) + 4 * (v?.activations ?? maxActivations),
+    0,
+  )
+  const budget = (device.deviceMemory <= 4 ? 48 : 128) * 1024 * 1024
+  return Math.max(1, Math.min(normal, 3, Math.floor(budget / (32 * 1024 * 1024 + cost))))
 }
 
 export class RoundPool {

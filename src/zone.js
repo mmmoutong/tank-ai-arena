@@ -38,7 +38,7 @@ export function clearPath(a, b, walls, pad = 3) {
   return true
 }
 
-function graph(walls) {
+export function graph(walls) {
   const edges = Array.from({ length: 144 }, (_, i) =>
     [i - 16, i + 1, i + 16, i - 1].filter((j) => j >= 0 && j < 144 && Math.abs((i % 16) - (j % 16)) <= 1),
   )

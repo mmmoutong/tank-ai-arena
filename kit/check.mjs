@@ -1,3 +1,4 @@
+import { replayHeader, replayData } from './src/archive.js'
 import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
 import { basename } from 'node:path'
 import assert from 'node:assert/strict'
@@ -23,7 +24,7 @@ async function main() {
   const full = flags.includes('--full')
   const code = readFileSync(file, 'utf8')
   const name = basename(file, '.js').slice(0, 32) || 'strategy'
-  const hero = { name, version: 'v4', color: exhibition[9].color, code }
+  const hero = { name, version: 'v5', color: exhibition[9].color, code }
   const vm = await loadVM()
   const diagnostic = probe(vm, code)
   out({ type: 'probe', scenarios: 6, ...diagnostic })
@@ -47,7 +48,7 @@ async function main() {
     for (const [index, entries] of series.entries()) {
       const key = (seed + (duel ? (index + 1) * 1009 : 0)) >>> 0
       const records = []
-      for (const job of schedule(mode, entries.length, maps, key)) {
+      for (const job of schedule(mode, entries.length, maps, key, 4, 5)) {
         const match = new Match(vm, job, entries, true)
         let r
         try {
@@ -57,7 +58,7 @@ async function main() {
           match.close()
         }
         const row = r.result.find((t) => t.id === 0)
-        const encoded = { log: Buffer.from(r.log).toString('base64'), errors: r.errors }
+        const encoded = replayData(r)
         const replay = restoreRecord(job, encoded)
         assert.deepEqual(replay.result, r.result)
         assert.deepEqual(replay.timeline, r.timeline)
@@ -88,7 +89,10 @@ async function main() {
       if (dir)
         writeFileSync(
           dir + '/' + mode + '-' + index + '.arena.json',
-          JSON.stringify({ kind: 'run', version: 4, entries, maps, mode, seed: key, records }),
+          JSON.stringify({
+            ...(await replayHeader({ scheduleVersion: 4, physics: 5, entries, maps, mode, seed: key })),
+            records,
+          }),
         )
     }
     out({

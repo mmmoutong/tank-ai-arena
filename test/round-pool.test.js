@@ -129,3 +129,15 @@ test('10,000 jobs finish exactly once in schedule order with six reusable worker
   assert.equal(pool.ready.size, 0)
   assert.deepEqual(started, ended)
 })
+
+test('unresponsive inference stops the batch without committing a forfeit', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { pool, workers, faults, ended } = setup(t, { count: 1 })
+  globalThis.document = { hidden: false }
+  t.after(() => { delete globalThis.document })
+  pool.start(0, fast)
+  t.mock.timers.tick(15000)
+  assert.match(faults[0], /未响应/)
+  assert.ok(workers[0].terminated)
+  assert.deepEqual(ended, [])
+})

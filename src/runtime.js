@@ -33,19 +33,27 @@ const adapter = `(function(){
     }
   }
 })()`
+// Preserve the legacy adapter byte-for-byte for QuickJS interrupt accounting.
+const currentAdapter = adapter
+  .replace('(data,cd,ammo)', '(data,cd,ammo,contact)')
+  .replace(
+    'const action=bot.update(s)',
+    's.me.collision=contact?parse(contact):null;const action=bot.update(s)',
+  )
 export class Bot {
   constructor(mod, source, config) {
+    this.current = config.physicsVersion === 5
     this.modern = config.version === 4
     this.vm = mod.newContext()
     const vm = this.vm
-    vm.runtime.setMemoryLimit(8 * 1024 * 1024)
+    vm.runtime.setMemoryLimit((this.current ? 12 : 8) * 1024 * 1024)
     vm.runtime.setMaxStackSize(256 * 1024)
     vm.runtime.setInterruptHandler(() => --this.budget <= 0)
-    this.budget = 100
+    this.budget = this.current ? 128 : 100
     try {
-      if (typeof source !== 'string' || source.length > 100000)
-        throw Error('策略文件请控制在 10 万字符以内')
-      const factory = this.take(vm.evalCode(adapter))
+      if (typeof source !== 'string' || source.length > (this.current ? 150000 : 100000))
+        throw Error(this.current ? '策略文件请控制在 15 万字符以内' : '策略文件请控制在 10 万字符以内')
+      const factory = this.take(vm.evalCode(this.current ? currentAdapter : adapter))
       try {
         // Seed top-level randomness too. No host objects are installed in this VM.
         const seed = (config.seed ^ (config.id * 99991)) >>> 0
@@ -100,10 +108,11 @@ export class Bot {
     }
     return result.value
   }
-  call(data, cd, ammo) {
+  call(data, cd, ammo, collision) {
     const vm = this.vm
-    this.budget = this.modern ? 24 : 12
+    this.budget = this.current ? 32 : this.modern ? 24 : 12
     const args = [vm.newString(data), vm.newNumber(cd), vm.newNumber(ammo)]
+    if (this.current && collision) args.push(vm.newString(JSON.stringify(collision)))
     try {
       const h = this.take(vm.callFunction(this.fn, vm.undefined, ...args))
       try {
@@ -126,11 +135,28 @@ export class Bot {
 }
 export function config(g, t) {
   if (g.zone)
-    return { version: 4, mode: g.job.mode, id: t.id, seed: g.job.seed, rules: arenaRules, walls: g.walls }
+    return {
+      version: 4,
+      ...(g.job.physics === 5 ? { physicsVersion: 5 } : {}),
+      mode: g.job.mode,
+      id: t.id,
+      seed: g.job.seed,
+      rules: arenaRules,
+      walls: g.walls,
+    }
   return { id: t.id, seed: g.job.seed, rules: RULES, walls: g.walls }
 }
+export function createEntrant(mod, entry, cfg, models) {
+  if (entry.kind === 'onnx') {
+    const model = models?.get(entry.hash)
+    if (!model || cfg.physicsVersion !== 5) throw Error('未加载对应版本的 ONNX 模型')
+    return model.player(cfg)
+  }
+  if (entry.kind && entry.kind !== 'js') throw Error('不支持的选手类型')
+  return new Bot(mod, entry.code, cfg)
+}
 export class Match {
-  constructor(mod, job, entries, validate = false) {
+  constructor(mod, job, entries, validate = false, models) {
     this.g = createGame(job)
     this.errors = []
     this.fail = job.slots.map(() => 0)
@@ -139,9 +165,9 @@ export class Match {
     try {
       for (const t of this.g.tanks) {
         try {
-          this.bots.push(new Bot(mod, entries[t.id].code, config(this.g, t)))
+          this.bots.push(createEntrant(mod, entries[t.id], config(this.g, t), models))
         } catch (e) {
-          if (validate) throw e
+          if (validate || entries[t.id].kind === 'onnx') throw e
           this.bots.push(null)
           this.errors.push({ tick: 0, id: t.id, message: e.message })
         }
@@ -154,7 +180,9 @@ export class Match {
   advance() {
     const g = this.g,
       n = this.bots.length
-    const data = JSON.stringify(snapshot(g))
+    const state = snapshot(g)
+    const data = JSON.stringify(state)
+    let pending
     const bytes = this.log.subarray(g.tick * n, (g.tick + 1) * n)
     for (let i = 0; i < n; i++) {
       const t = g.tanks[i],
@@ -167,19 +195,38 @@ export class Match {
         bytes[i] = 255
         continue
       }
-      try {
-        bytes[i] = b.call(data, t.cooldown, t.ammo)
-        this.fail[i] = 0
-      } catch (e) {
+      const fail = (e) => {
         bytes[i] = ++this.fail[i] >= 3 ? 255 : 4
-        if (this.errors.length < 96) this.errors.push({ tick: g.tick, id: t.id, message: e.message })
+        if (this.errors.length < 96)
+          this.errors.push({ tick: g.tick, id: t.id, message: String(e.message).slice(0, 200) })
+      }
+      try {
+        if (b.decide) {
+          pending ??= []
+          pending.push(
+            b.decide(state, t.collision).then((action) => {
+              bytes[i] = action
+              this.fail[i] = 0
+            }, fail),
+          )
+        } else {
+          bytes[i] = b.call(data, t.cooldown, t.ammo, t.collision)
+          this.fail[i] = 0
+        }
+      } catch (e) {
+        fail(e)
       }
     }
+    if (pending) return Promise.all(pending).then(() => this.settle(bytes))
+    this.settle(bytes)
+  }
+  settle(bytes) {
+    const g = this.g
     step(g, bytes)
     if (g.done)
       for (const bot of this.bots) {
         try {
-          bot?.call(JSON.stringify(g.result), -1, 0)
+          bot?.call?.(JSON.stringify(g.result), -1, 0)
         } catch {
           /* A post-game callback cannot affect scoring. */
         }

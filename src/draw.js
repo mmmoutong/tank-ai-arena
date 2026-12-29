@@ -32,7 +32,7 @@ function battlefield(walls) {
   function lines(dy, width, color) {
     c.lineWidth = width
     c.strokeStyle = color
-    c.lineCap = 'square'
+    c.lineCap = 'round'
     c.beginPath()
     for (const [x, y, u, v] of walls) {
       c.moveTo(x, y + dy)
@@ -165,7 +165,7 @@ function field(c, g) {
   }
   c.restore()
 }
-function tank(c, t, color, tick) {
+function tank(c, t, color, tick, walls) {
   c.save()
   c.translate(t.x, t.y)
   c.rotate(t.angle)
@@ -173,14 +173,27 @@ function tank(c, t, color, tick) {
   halo.addColorStop(0, color + '35')
   halo.addColorStop(1, color + '00')
   disc(c, 0, 0, 25, halo)
-  if (tick - t.lastShot < 4) disc(c, 21, 0, 5 - (tick - t.lastShot), '#fff8be')
+
   if (t.rapidUntil > tick || t.superReady)
     ring(c, 0, 0, 16, t.superReady ? itemColors.super : itemColors.rapid)
+  // Clip the barrel and hull at the actual wall surface. The muzzle
+  // flash is cosmetic and must not suggest that a shot crossed the wall.
+  let radius = 27
+  for (const [a, b, u, v] of walls) {
+    const dx = t.x - Math.max(a, Math.min(u, t.x)),
+      dy = t.y - Math.max(b, Math.min(v, t.y))
+    if (dx * dx + dy * dy < 900) radius = Math.min(radius, Math.hypot(dx, dy) - 3)
+  }
+  if (radius < 27) {
+    c.beginPath()
+    c.arc(0, 0, Math.max(0, radius), 0, Math.PI * 2)
+    c.clip()
+  }
+  if (tick - t.lastShot < 4) disc(c, 21, 0, 5 - (tick - t.lastShot), '#fff8be')
   box(c, -12, -11, 24, 23, 3, '#060e19')
   for (const y of [-10, 6]) {
     box(c, -11, y, 22, 4, 1, color)
-    for (let j = -9; j < 11; j += 4)
-      box(c, j + (t.move || 0) * (tick % 4) * 0.6, y, 1.5, 4, 0, '#0a1725aa')
+    for (let j = -9; j < 11; j += 4) box(c, j + (t.move || 0) * (tick % 4) * 0.6, y, 1.5, 4, 0, '#0a1725aa')
   }
   box(c, -10, -6, 19, 12, 2, color)
   box(c, -10, -6, 19, 12, 2, '#15223966')
@@ -241,12 +254,20 @@ export function renderer(canvas) {
       }
       c.restore()
     }
-    for (const t of g.tanks) if (t.alive) tank(c, t, entries[t.id].color, g.tick)
+    for (const t of g.tanks) if (t.alive) tank(c, t, entries[t.id].color, g.tick, walls)
     for (const p of g.bullets) {
       const color = entries[p.owner].color
       if (p.super) ring(c, p.x, p.y, 5.5, itemColors.super, 1.8)
-      const x = p.x - p.vx * 0.048,
-        y = p.y - p.vy * 0.048,
+      // Do not extrapolate the outgoing segment backwards through the wall.
+      const bounce = g.fx?.findLast(
+        (e) =>
+          (e.bullet === undefined ? e.owner === p.owner : e.bullet === p.id) &&
+          e.tick >= g.tick - 3 &&
+          Math.hypot(e.x - p.x, e.y - p.y) <= 12,
+      )
+      const length = bounce ? Math.min(0.048, Math.hypot(bounce.x - p.x, bounce.y - p.y) / 240) : 0.048
+      const x = p.x - p.vx * length,
+        y = p.y - p.vy * length,
         trail = c.createLinearGradient(x, y, p.x, p.y)
       trail.addColorStop(0, color + '00')
       trail.addColorStop(1, color)
@@ -281,7 +302,9 @@ export function renderer(canvas) {
     for (const t of g.tanks)
       if (t.alive) {
         const e = entries[t.id],
-          txt = e.name,
+          txt = entries.some((other) => other !== e && other.name === e.name)
+            ? e.name + ' · ' + e.version
+            : e.name,
           w = Math.min(190, c.measureText(txt).width) + 10
         let x = Math.max(w / 2 + 6, Math.min(954 - w / 2, t.x)),
           y = t.y

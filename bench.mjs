@@ -1,3 +1,4 @@
+import { replayHeader, replayData } from './src/archive.js'
 import { performance } from 'node:perf_hooks'
 import { loadVM, Match } from './src/runtime.js'
 import { schedule, scheduleVersion } from './src/engine.js'
@@ -18,7 +19,7 @@ const seed = astra ? 635517 : 6825
 const mod = await loadVM()
 for (const mode of ['cup', 'duel']) {
   const rounds = !astra && mode === 'cup' ? 30 : maps
-  const jobs = schedule(mode, entries.length, rounds, seed, version),
+  const jobs = schedule(mode, entries.length, rounds, seed, version, astra ? 3 : 5),
     start = performance.now()
   let ticks = 0,
     calls = 0,
@@ -37,8 +38,8 @@ for (const mode of ['cup', 'duel']) {
       if (!astra)
         for (const p of match.g.pickups) {
           if (
-            match.g.tanks.filter((t) => t.alive && (t.x - p.x) ** 2 + (t.y - p.y) ** 2 <= 120 ** 2)
-              .length >= 2
+            match.g.tanks.filter((t) => t.alive && (t.x - p.x) ** 2 + (t.y - p.y) ** 2 <= 120 ** 2).length >=
+            2
           )
             contested.add(p.id)
         }
@@ -56,8 +57,7 @@ for (const mode of ['cup', 'duel']) {
     else {
       const placement = r.result.reduce((s, t) => s + t.placement, 0)
       assert.ok(Math.abs(placement - (astra ? 30 : 7.5) * entries.length) < 1e-8)
-      for (const t of r.result)
-        assert.equal(t.points, t.placement + t.combat + (t.pressure ?? 0) + t.victory)
+      for (const t of r.result) assert.equal(t.points, t.placement + t.combat + (t.pressure ?? 0) + t.victory)
     }
     assert.deepEqual(replay(r)(r.ticks).result, r.result)
     if (!astra) {
@@ -85,7 +85,7 @@ for (const mode of ['cup', 'duel']) {
         draw: !r.result[0].win,
       })
     }
-    records.push({ log: Buffer.from(r.log).toString('base64'), errors: r.errors })
+    records.push(replayData(r))
     if (astra) {
       results.push(r.result)
       ricochets += r.events.filter((e) => e.by === 0 && e.target !== 0 && e.bounces > 0).length
@@ -125,13 +125,16 @@ for (const mode of ['cup', 'duel']) {
       draws: sum('draw'),
     }
     console.log(summary)
-    mkdirSync('output/v4', { recursive: true })
+    mkdirSync('output/v5', { recursive: true })
     writeFileSync(
-      'output/v4/' + mode + '.arena.json',
-      JSON.stringify({ kind: 'run', version, entries, maps: rounds, mode, seed, records }),
+      'output/v5/' + mode + '.arena.json',
+      JSON.stringify({
+        ...(await replayHeader({ scheduleVersion: version, physics: 5, entries, maps: rounds, mode, seed })),
+        records,
+      }),
     )
     writeFileSync(
-      'output/v4/' + mode + '.metrics.json',
+      'output/v5/' + mode + '.metrics.json',
       JSON.stringify({ summary, metrics, roundtimes }, null, 2),
     )
   }
@@ -139,7 +142,13 @@ for (const mode of ['cup', 'duel']) {
     const { table, pairs } = stats(entries, results, version)
     const file = 'output/astra/' + mode + '-' + seed + '.arena.json'
     mkdirSync('output/astra', { recursive: true })
-    writeFileSync(file, JSON.stringify({ kind: 'run', version, entries, maps, mode, seed, records }))
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...(await replayHeader({ scheduleVersion: version, entries, maps, mode, seed })),
+        records,
+      }),
+    )
     console.table(
       table.map(({ name, version, average, wins, kills, played }) => ({
         name,

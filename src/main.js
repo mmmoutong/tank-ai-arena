@@ -33,14 +33,7 @@ import {
   Radio,
   RefreshCcw,
 } from 'lucide'
-import {
-  schedule,
-  scheduleVersion,
-  usesBalancedScoring,
-  createGame,
-  arenaRules,
-  RULES,
-} from './engine.js'
+import { schedule, scheduleVersion, usesBalancedScoring, createGame, arenaRules, RULES } from './engine.js'
 import { renderer } from './draw.js'
 import { replay, restoreRecord } from './replay.js'
 import { palette } from './demo.js'
@@ -48,9 +41,13 @@ import { exhibition as builtins } from './exhibition.js'
 import { itemNames, itemColors } from './items.js'
 import { installModels, maxEntrants } from './roster.js'
 import * as db from './db.js'
-import { RoundPool, workerLimit } from './round-pool.js'
+import { replayHeader, replayData, fingerprint, parseRoster, bindRoster } from './archive.js'
+import { RoundPool, arenaLimit } from './round-pool.js'
+import { modelLimit, modelSizeLabel, macLabel } from './model-limits.js'
+import modelSpec from '../docs/ONNX.md?raw'
 import brief from '../docs/AI.md?raw'
-import instructions from '../docs/提交提示词.txt?raw'
+import jsPrompt from '../docs/JS参赛提示词.txt?raw'
+import onnxPrompt from '../docs/ONNX参赛提示词.txt?raw'
 const icons = {
   Swords,
   History,
@@ -96,8 +93,9 @@ const icon = (i) => (i ? `<i data-lucide="${i}"></i>` : '')
 const btn = (act, label, i = '', cls = '', v = '', title = label) =>
   `<button type="button" data-act="${act}" data-v="${esc(v)}" class="${cls}" title="${esc(title)}" aria-label="${esc(title)}">${icon(i)}${label ? `<span>${esc(label)}</span>` : ''}</button>`
 const fill = () => createIcons({ icons })
-const tag = (e) =>
-  `<span class="name" title="${esc(e.name)} · ${esc(e.version)}"><i class="dot" style="--color:${e.color}"></i>${esc(e.name)}</span>`
+const playerName = (e) => (e.version === '示例' ? e.name : e.name + ' · ' + e.version)
+const tag = (e, withVersion = true) =>
+  `<span class="name" title="${esc(e.name)} · ${esc(e.version)}"><i class="dot" style="--color:${e.color}"></i>${esc(withVersion ? playerName(e) : e.name)}</span>`
 const clock = (t) =>
   [Math.floor(t / 3600), Math.floor(t / 60) % 60].map((n) => String(n).padStart(2, '0')).join(':')
 const date = (t) => new Date(t).toLocaleString('zh-CN', { hour12: false })
@@ -124,6 +122,8 @@ let S = null,
   roundPage = 0,
   toastTimer,
   setupState
+const model = (e) => e.kind === 'onnx'
+const typeLabel = (e) => (model(e) ? 'ONNX' : 'JS')
 const eligible = (e) => !isSample(e) && e.apiVersion === 4
 const isSample = (e) => e.version === '示例' || e.id.startsWith('demo')
 const getRoute = () => location.hash.slice(1) || 'watch'
@@ -169,7 +169,7 @@ function route() {
   view = tab
   if (view !== 'replay') playing = null
   if (S?.demo && view !== 'watch') stop()
-  const current = ['replay', 'result'].includes(view) ? 'history' : view
+  const current = view === 'setup-watch' ? 'watch' : ['replay', 'result'].includes(view) ? 'history' : view
   $('nav').innerHTML = navs
     .map(([k, i, t]) => `<a href="#${k}" class="${k === current ? 'active' : ''}">${icon(i)}${t}</a>`)
     .join('')
@@ -190,8 +190,11 @@ function route() {
     arena()
   } else if (view === 'bots') libraryPage()
   else if (view === 'history') historyPage()
-  else if (['cup', 'duel'].includes(view)) settings(view)
-  else navigate('watch')
+  else if (['cup', 'duel', 'setup-watch'].includes(view)) {
+    const mode = view === 'setup-watch' ? 'watch' : view
+    const draft = setupState?.target === mode ? setupState.draft : null
+    settings(mode, false, draft?.rosterList ?? library, draft)
+  } else navigate('watch')
   fill()
 }
 window.addEventListener('hashchange', route)
@@ -202,7 +205,7 @@ function stop() {
   S = null
 }
 function demo() {
-  const [job] = schedule('demo', builtins.length, 1, randomSeed())
+  const [job] = schedule('demo', builtins.length, 1, randomSeed(), 4, 5)
   S = {
     run: { entries: builtins, mode: 'demo', scheduleVersion, total: 1, seed: job.seed, done: 0 },
     jobs: [job],
@@ -212,10 +215,10 @@ function demo() {
   }
   startRound(0)
 }
-function launch(run, records = [], fast = run.mode !== 'watch') {
+function launch(run, records = [], fast = run.mode !== 'watch', entrants = run.entries) {
   stop()
   const jobs = db.runJobs(run)
-  S = { run, records, jobs, fast, paused: false }
+  S = { run, records, jobs, entrants, fast, paused: false }
   startRound(jobs.findIndex((_, i) => !records[i]))
   navigate(fast ? 'result/' + run.id : 'watch')
 }
@@ -250,9 +253,9 @@ function startRound(index) {
   s.fault = ''
   s.pool ??= new RoundPool({
     jobs: s.jobs,
-    entries: s.run.entries,
+    entries: s.entrants ?? s.run.entries,
     records: s.records,
-    limit: workerLimit(navigator),
+    limit: arenaLimit(navigator, s.entrants ?? s.run.entries),
     createWorker: mkWorker,
     onFault: (message) => fault(s, message),
     onFrame: (frame) => {
@@ -354,9 +357,7 @@ function scoringText(mode, version = scheduleVersion) {
       '按场均分排名，同分并列。'
     )
   if (!usesBalancedScoring(version))
-    return mode === 'duel'
-      ? '旧版累计积分，胜 1 分、平 0.5 分、负 0 分。'
-      : '旧版累计名次积分，击杀不加分。'
+    return mode === 'duel' ? '旧版累计积分，胜 1 分、平 0.5 分、负 0 分。' : '旧版累计名次积分，击杀不加分。'
   const rule =
     mode === 'duel'
       ? '每对交手局数相同。胜 100 分，平 50 分，负 0 分。异常出局判负。'
@@ -391,7 +392,7 @@ function ranking(run, table, compact = false) {
     const points = modern ? (e.average?.toFixed(2) ?? '—') : e.points
     return `<tr><td>${e.rank ?? '—'}　${tag(e)}</td><td>${e.played}</td>${extra}<td class="lime"><b>${points}</b></td></tr>`
   })
-  return `<div class="table"><table><thead><tr><th>排名 · 策略</th><th>场次</th>
+  return `<div class="table"><table><thead><tr><th>排名 · 选手</th><th>场次</th>
     ${compact ? '' : '<th>胜率</th><th>场均击杀</th>' + (pressure ? '<th>场均压制</th>' : '') + '<th>平均生存</th>'}
     ${modern && !compact ? '<th>异常出局</th>' : ''}
     <th>${modern ? '场均分' : '累计积分'}</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
@@ -462,7 +463,7 @@ function mvp(result, entries) {
   )
 }
 function eventText(e, entries) {
-  const id = (x) => '<b style="color:' + entries[x].color + '">' + esc(entries[x].name) + '</b>'
+  const id = (x) => '<b style="color:' + entries[x].color + '">' + esc(playerName(entries[x])) + '</b>'
   const item = itemNames[e.item],
     loc = ' (' + e.x + ', ' + e.y + ')'
   let text
@@ -521,7 +522,7 @@ function eventText(e, entries) {
 function telemetry(g, entries, duel, final) {
   const el = $('telemetry')
   const key = Math.floor(g.tick / 6) + '-' + g.events.length + '-' + (g.timeline?.length || 0)
-  if (el.dataset.key === key && !final && !g.done) return
+  if (el.dataset.key === key && !final && !g.done && !playing?.paused) return
   el.dataset.key = key
   const zone = g.zone
   const windowText = !zone
@@ -570,7 +571,23 @@ function telemetry(g, entries, duel, final) {
                 ? '极速 ' + seconds(t.rapidUntil - g.tick)
                 : '●'.repeat(t.ammo)
       return (
-        '<div class="driver ' +
+        '<div ' +
+        (t.collision
+          ? 'title="上一步 · ' +
+            ['倒车', '停车', '前进'][t.move + 1] +
+            (t.collision.blockedByWall ? ' · 撞墙' : '') +
+            (t.collision.blockedByTank ? ' · 车阻' : '') +
+            ' · 连续受阻 ' +
+            t.collision.stuckTicks +
+            ' 步 · 最近 ' +
+            t.collision.windowTicks +
+            ' 步换向 ' +
+            t.collision.directionChanges +
+            ' 次 · 净位移 ' +
+            t.collision.displacement.toFixed(1) +
+            ' px" '
+          : '') +
+        'class="driver ' +
         (!t.alive ? 'out' : '') +
         '">' +
         tag(entries[t.id]) +
@@ -593,10 +610,9 @@ function telemetry(g, entries, duel, final) {
     '</strong></div>' +
     (zone
       ? '<div class="sectors">' +
-        Array.from(
-          { length: 6 },
-          (_, i) => '<i class="' + (i >= zone.phase ? 'safe' : '') + '"></i>',
-        ).join('') +
+        Array.from({ length: 6 }, (_, i) => '<i class="' + (i >= zone.phase ? 'safe' : '') + '"></i>').join(
+          '',
+        ) +
         '</div><div class="supply">' +
         supply +
         '</div>'
@@ -687,8 +703,7 @@ async function playRecord(run, records, index, at = 0, paused = false) {
 }
 function seekTo(n) {
   if (!playing) {
-    if (S.records[S.index])
-      playRecord(S.run, S.records, S.index, Math.min(n, S.records[S.index].ticks), true)
+    if (S.records[S.index]) playRecord(S.run, S.records, S.index, Math.min(n, S.records[S.index].ticks), true)
     return
   }
   const s = playing
@@ -712,12 +727,12 @@ function animation(now) {
 }
 requestAnimationFrame(animation)
 
-function settings(mode, inModal = false, rosterList = library) {
+function settings(mode, inModal = false, rosterList = library, draft = null) {
   const selected = rosterList.filter(eligible).slice(0, maxEntrants)
   const roster = rosterList
     .map(
       (e, i) =>
-        `<label class="check"><input type="checkbox" name="pick" value="${i}" ${selected.includes(e) ? 'checked' : ''}>${tag(e)}<small class="push">${esc(e.version)}</small></label>`,
+        `<label class="check"><input type="checkbox" name="pick" value="${i}" ${selected.includes(e) ? 'checked' : ''}>${tag(e, false)}<small class="push">${typeLabel(e)} · ${esc(e.version)}</small></label>`,
     )
     .join('')
   const content = `<div id="setup">
@@ -727,10 +742,11 @@ function settings(mode, inModal = false, rosterList = library) {
       <label id="custom" hidden>自定义局数（1–10,000）<input type="number" id="mapcount" min="1" max="${maxMaps}" value="5"></label>
       <label>运行方式<select id="runmode"><option value="watch">实时观战</option><option value="fast" ${mode !== 'watch' ? 'selected' : ''}>快速模拟</option></select></label>
     </div>
-    <div class="line mb"><h3>选择参赛策略 <span id="total" class="lime"></span></h3><div class="actions">${btn('clear', '清空', '', 'flat small')}${btn('all', '选正式', '', 'flat small')}${btn('examples', '选示例', '', 'small')}${btn('bots', '管理策略', 'bot', 'small')}</div></div>
+    <div class="line mb"><h3>选择参赛选手 <span id="total" class="lime"></span></h3><div class="actions">${btn('clear', '清空', '', 'flat small')}${btn('all', '选正式', '', 'flat small')}${btn('examples', '选示例', '', 'small')}${btn('bots', '管理策略', 'bot', 'small')}</div></div>
     <p id="lineup"></p><div class="two">${roster || '<p>请先导入策略。</p>'}</div>
     <div class="sep"></div>
-    <details class="rules"><summary>查看战斗规则 · v4</summary>
+    <details class="rules"><summary>查看战斗规则 · v5</summary>
+      <p>同时最先命中两车时两车一起出局。JS 每步 32 个检查计数，ONNX 每步最多 ${macLabel}。两者均按 60 Hz 决策。</p>
       <p>前 1 秒只能移动和转向。炮口随车头，一击淘汰。炮弹最多同时 5 发，普通弹反弹 5 次，强化弹 10 次，反弹后能击毁自己。</p>
       <p>每 5 秒空投一件，提前 2 秒预告。一次携带一件，自主使用。极速装填持续 4 秒，超级反弹强化下一发。地雷 1 秒后布防，敌车靠近后 0.6 秒爆炸，炮弹可引爆。</p>
       <p>15 秒起每 10 秒缩圈，65 秒全场关闭。连续在圈外 2 秒出局，回圈清零。黄虚线围出下一圈，红色斜纹为圈外。</p>
@@ -745,13 +761,23 @@ function settings(mode, inModal = false, rosterList = library) {
   else
     page(
       modes[mode],
-      mode === 'cup'
-        ? '每局一张新地图，按场均分排名。'
-        : '随机安排对阵顺序、地图、出生点和朝向，记录每对策略的胜负。',
+      mode === 'watch'
+        ? '实时观看混战，按场均分排名。'
+        : mode === 'cup'
+          ? '每局一张新地图，按场均分排名。'
+          : '随机安排对阵顺序、地图、出生点和朝向，记录每对策略的胜负。',
       '',
       `<div class="panel">${content}</div>${runCards(runs.filter((r) => r.mode === mode).slice(0, 4))}`,
     )
   setupState = { mode, inModal, rosterList }
+  if (draft) {
+    $('setup')
+      .querySelectorAll('[name=pick]')
+      .forEach((c) => (c.checked = draft.list.includes(rosterList[+c.value])))
+    $('maps').value = draft.maps
+    $('mapcount').value = draft.count
+    $('runmode').value = draft.runmode
+  }
   $('setup').oninput = estimate
   estimate()
 }
@@ -768,7 +794,7 @@ function estimate() {
   root.querySelector('#lineup').textContent = list.some(isSample)
     ? '已选择示例策略，成绩仅供演示。'
     : n < 2
-      ? '正式比赛请先导入至少两份 v4 策略。点击「选示例」可体验比赛。'
+      ? '正式比赛请先导入至少两名 JS 或 ONNX 选手。点击「选示例」可体验比赛。'
       : '已选正式策略 · 一击淘汰 · 固定炮口 · 15 秒开始缩圈'
   root.querySelector('#total').textContent = n + ' / ' + maxEntrants
   const total = mode === 'duel' ? ((n * (n - 1)) / 2) * maps : maps
@@ -786,10 +812,14 @@ async function begin(el) {
   if (!valid) return
   el.disabled = true
   try {
-    for (const e of list) if (!eligible(e) && !isSample(e)) await validate(e)
+    for (const e of list) {
+      if (model(e)) {
+        if (!(await db.hasModel(e.hash))) throw Error('请补回模型 ' + e.name)
+      } else if (!eligible(e) && !isSample(e)) await validate(e)
+    }
   } catch (error) {
     el.disabled = false
-    throw Error('旧版策略需要更新到 v4 · ' + error.message)
+    throw Error('参赛检查失败 · ' + error.message)
   }
   const used = new Set()
   const entries = list.map((e) => {
@@ -797,8 +827,14 @@ async function begin(el) {
     used.add(color)
     return { ...e, color }
   })
+  if (!el.isConnected) return
   const run = db.newRun(mode, entries, maps, randomSeed())
-  await db.putRun(run)
+  try {
+    await db.putRun(run)
+  } catch (e) {
+    el.disabled = false
+    throw e
+  }
   runs.unshift(run)
   modal.close()
   launch(run, [], fast)
@@ -810,8 +846,8 @@ function runCards(list) {
   return `<div class="history">${list
     .map(
       (r) => `<div class="item">
-    <div><h3>${modes[r.mode]}　<small>${r.entries.some((e) => e.version === '示例') ? '含示例 · ' : ''}${r.entries.length} 个策略 · ${mapLabel(r)}</small></h3><small>${date(r.time)} · #${r.seed}</small></div>
-    <div><b>${r.done} / ${r.total}</b> <span class="dim">局　${r.done === r.total ? '已完成' : S?.run === r && !S.paused && !S.fault ? '进行中' : '可续跑'}</span></div>
+    <div><h3>${modes[r.mode]}　<small>${r.entries.some((e) => e.version === '示例') ? '含示例 · ' : ''}${r.entries.length} 名选手 · ${mapLabel(r)}</small></h3><small>${date(r.time)} · #${r.seed}</small></div>
+    <div><b>${r.done} / ${r.total}</b> <span class="dim">局　${r.done === r.total ? '已完成' : S?.run === r && !S.paused && !S.fault ? '进行中' : r.imported ? '已导入' : '可续跑'}</span></div>
     <div class="actions">${btn('detail', '赛况与回放', 'chevron-right', '', r.id)}${btn('removeRun', '', 'trash-2', 'icon flat', r.id, '删除赛事')}</div>
     </div>`,
     )
@@ -820,7 +856,7 @@ function runCards(list) {
 function historyPage() {
   page(
     '比赛与回放',
-    '本机保存已完成的对局。未结束的赛事可从下一局继续。',
+    '纯回放不含选手文件。续赛需本机具备对应版本。旧版备份可能含源码，请重新导出后再分享。',
     btn('importRun', '导入赛事', 'upload') + btn('setup', '新建比赛', 'plus', 'primary'),
     runs.length
       ? runCards(runs)
@@ -830,7 +866,11 @@ function historyPage() {
 async function detail(run) {
   const records = S?.run === run ? S.records : await db.loadSummaries(run.id)
   if (getRoute() !== 'result/' + run.id) return
-  shown = { run, records }
+  const binding = run.imported
+    ? await bindRoster(run.entries, library, db.hasModel)
+    : { missing: [], bound: run.entries }
+  if (getRoute() !== 'result/' + run.id) return
+  shown = { run, records, ...binding }
   roundPage = 0
   renderDetail()
 }
@@ -839,14 +879,16 @@ function renderDetail() {
     active = S?.run === r && !S.finished && !S.fault
   const scroll = window.scrollY
   const actions =
-    btn('exportRun', '导出赛事', 'download') +
-    (r.scheduleVersion === 4 ? btn('repeat', '原阵容再赛', 'refresh-ccw') : '') +
-    (active
-      ? btn('pauseBatch', S.paused ? '继续' : '暂停', S.paused ? 'play' : 'pause') +
-        btn('switch', S.fast ? '实时观战' : '快速模拟', S.fast ? 'eye' : 'zap', 'primary')
-      : r.done < r.total
-        ? btn('resume', '继续比赛', 'play', 'primary')
-        : '')
+    btn('exportRun', '导出纯回放', 'download') +
+    (shown.missing.length
+      ? ''
+      : (r.scheduleVersion === 4 ? btn('repeat', '原阵容再赛', 'refresh-ccw') : '') +
+        (active
+          ? btn('pauseBatch', S.paused ? '继续' : '暂停', S.paused ? 'play' : 'pause') +
+            btn('switch', S.fast ? '实时观战' : '快速模拟', S.fast ? 'eye' : 'zap', 'primary')
+          : r.done < r.total
+            ? btn('resume', '继续比赛', 'play', 'primary')
+            : ''))
   let status = r.done === r.total ? '赛事完成' : '已保存进度'
   if (active) {
     const parallel = Math.min(S.pool.limit, r.total - r.done)
@@ -857,9 +899,10 @@ function renderDetail() {
   const stats = `<div class="panel">
     <div class="line"><b>${status}</b>
     <b>${r.done} / ${r.total} 局</b></div>
+    ${shown.missing.length ? '<p class="danger">仅可观看 · 续赛或再赛需在策略库补回原文件：' + shown.missing.map((e) => esc(e.name) + ' ' + esc(e.version) + ' · ' + e.hash.slice(0, 10)).join('，') + '</p>' : ''}
     <div class="progress"><b style="width:${(r.done * 100) / r.total}%"></b></div>
     ${S?.run === r && S.fault ? `<p class="danger">${esc(S.fault)}</p>` : ''}
-    <p>${r.entries.some((e) => e.id.startsWith('demo') || e.version === '示例') ? '含示例策略 · ' : ''}${r.entries.length} 个策略　·　${mapLabel(r)}　·　种子 ${r.seed}　·　${date(r.time)}</p>
+    <p>物理 v${r.physics ?? r.scheduleVersion ?? 1} · ${r.entries.filter(model).length} ONNX · ${r.entries.filter((e) => !model(e)).length} JS · ${r.entries.some((e) => e.id.startsWith('demo') || e.version === '示例') ? '含示例策略 · ' : ''}${r.entries.length} 名选手　·　${mapLabel(r)}　·　种子 ${r.seed}　·　${date(r.time)}</p>
     ${ranking(r, table)}</div>`
   page(
     modes[r.mode],
@@ -885,7 +928,7 @@ function renderRounds() {
           a,
           j,
         ) => `<div class="round"><small>第 ${offset + j + 1} 局</small><span>${outcome(a.result, r.entries)}</span>
-      ${r.mode === 'duel' ? `<small>${a.job.slots.map((k) => esc(r.entries[k].name)).join(' vs ')}</small>` : ''}
+      ${r.mode === 'duel' ? `<small>${a.job.slots.map((k) => esc(playerName(r.entries[k]))).join(' vs ')}</small>` : ''}
       <small>${(a.ticks / 60).toFixed(2)} 秒　#${a.job.seed}</small>
       <div class="actions push">${btn('report', a.errorCount ? '异常 · ' + a.errorCount : '明细', '', a.errorCount ? 'small danger' : 'small', offset + j)}
       ${btn('playRound', '回放', 'play', 'small', offset + j)}</div></div>`,
@@ -919,26 +962,34 @@ async function report(i) {
 async function restart(run) {
   if (S && !S.demo && S.run !== run && !S.finished && !confirm('暂停当前比赛并继续此赛事？')) return
   const records = shown?.run === run && !S?.fault ? shown.records : await db.loadSummaries(run.id)
+  if (run.imported) {
+    const { missing, bound } = await bindRoster(run.entries, library, db.hasModel)
+    if (missing.length) throw Error('缺少原选手文件，无法继续比赛')
+    return launch(run, records, true, bound)
+  }
   launch(run, records, true)
 }
 function libraryPage() {
   page(
     '策略库',
-    '规则 v4 · 导入时自动按文件名命名。示例只供试跑，正式比赛默认不选。',
-    btn('brief', '模型参赛包', 'clipboard') + btn('edit', '导入策略', 'plus', 'primary'),
-    `<div class="drop" id="drop" tabindex="0" role="button" data-act="file">拖入 .js 文件，或点击选择文件</div>
+    '本地选手 · 导入后自动试跑，支持不同版本同场参赛。',
+    btn('brief', 'JS 参赛包', 'file-code', '', 'js') +
+      btn('brief', 'ONNX 参赛包', 'bot', '', 'onnx') +
+      btn('file', '导入选手', 'plus', 'primary'),
+    `<div class="drop" id="drop" tabindex="0" role="button" data-act="file"><b>拖入 JS 策略或 ONNX 模型</b><br><small>JS · 15 万字符 / 12 MiB / 每步 32 计数　 ONNX · ${modelSizeLabel} / 每步 ${macLabel}</small></div>
+    <div class="line mb"><h3>参赛选手　<small>${library.filter((e) => !isSample(e)).length} 份 · 含 ${library.filter(model).length} 个模型</small></h3><div class="actions">${btn('edit', '粘贴 JS', 'file-code', 'small')}${btn('spec', 'ONNX 规格', 'scan', 'small')}</div></div>
     <div class="cards">${library
       .map(
-        (e, i) => `<div class="panel">
+        (e, i) => `<div class="panel ${model(e) ? 'model-card' : ''}">
       <div class="row"><div class="bot-icon" style="color:${e.color}">${icon('bot')}</div>
-      <div><h3>${esc(e.name)}</h3><small>${esc(e.version)}　·　${isSample(e) ? '示例策略' : eligible(e) ? 'v4 · 已试跑' : '旧版 · 需适配 v4'}</small></div></div>
+      <div><h3>${esc(e.name)}</h3><small>${esc(e.version)}　·　${isSample(e) ? '示例策略' : eligible(e) ? typeLabel(e) + ' · 已试跑' : '旧版 · 需试跑'}</small></div></div>
       <div class="sep"></div><div class="actions">
-        ${btn('edit', '查看 / 新版本', 'file-code', 'small', i)}
-        ${btn('exportBot', '', 'download', 'flat icon push', i, '导出 .js')}
+        ${model(e) ? btn('modelInfo', '模型详情', 'scan', 'small', i) : btn('edit', '查看 / 新版本', 'file-code', 'small', i)}
+        ${btn('exportBot', '', 'download', 'flat icon push', i, model(e) ? '导出 .onnx' : '导出 .js')}
         ${btn('removeBot', '', 'trash-2', 'flat icon', i, '删除策略')}</div></div>`,
       )
       .join('')}</div>
-        <div class="row mt">${btn('restore', '补回演示策略', 'refresh-ccw', 'flat')}${btn('exportBots', '导出策略库', 'download', 'flat')}${btn('importBots', '导入策略库', 'upload', 'flat')}</div>`,
+        <div class="row mt">${btn('restore', '补回演示策略', 'refresh-ccw', 'flat')}${btn('exportBots', '导出 JS 库', 'download', 'flat')}${btn('importBots', '导入 JS 库', 'upload', 'flat')}</div>`,
   )
   $('drop').ondragover = (e) => {
     e.preventDefault()
@@ -948,7 +999,7 @@ function libraryPage() {
   $('drop').ondrop = (e) => {
     e.preventDefault()
     e.currentTarget.classList.remove('over')
-    readScript(e.dataTransfer.files[0])
+    readEntrant(e.dataTransfer.files[0]).catch(fail)
   }
   $('drop').onkeydown = (e) => {
     if (e.key === 'Enter') e.currentTarget.click()
@@ -966,13 +1017,83 @@ function pickFile(accept, fn) {
   f.type = 'file'
   f.accept = accept
   f.onchange = () => {
-    if (f.files[0]) fn(f.files[0])
+    if (f.files[0]) fn(f.files[0]).catch((e) => toast(e.message))
   }
   f.click()
 }
+async function readEntrant(f) {
+  if (!f) return
+  if (!/\.onnx$/i.test(f.name)) return readScript(f)
+  if (f.size > modelLimit || !f.size) throw Error(`请选择不超过 ${modelSizeLabel} 的 ONNX 文件`)
+  const bytes = new Uint8Array(await f.arrayBuffer())
+  const hash = await fingerprint(bytes)
+  const name = f.name.slice(0, -5).slice(0, 32)
+  const color = palette[library.length % palette.length]
+  let version = 1
+  while (library.some((e) => e.name === name && e.version === version + '.0')) version++
+  openModal(
+    '导入 ONNX 模型',
+    `
+    <div class="fields"><label>选手名称<input id="botname" maxlength="32" value="${esc(name)}"></label>
+    <label>版本<input id="version" maxlength="14" value="${version}.0"></label>
+    <label>颜色<input type="color" id="color" value="${color}"></label></div>
+    <div class="kit-card"><div><h3>ONNX · obs v1</h3><small>${(bytes.length / 1024).toFixed(1)} KiB · ${hash.slice(0, 16)}</small></div><b id="modelStatus">正在检查模型…</b></div>
+    <p id="error"></p><div class="line mt"><small>仅在本机运行 · 单挑和十车混战</small><button class="primary" id="saveModel" disabled>保存选手</button></div>`,
+  )
+  const save = $('saveModel'),
+    err = $('error'),
+    status = $('modelStatus')
+  try {
+    const { type, ...info } = await validate({ kind: 'onnx', bytes, hash })
+    if (!save.isConnected || !modal.open) return
+    status.textContent = '试跑通过'
+    err.textContent = modelText(info)
+    save.disabled = false
+    save.onclick = async () => {
+      const e = {
+        name: $('botname').value.trim(),
+        version: $('version').value.trim(),
+        color: $('color').value,
+        id: crypto.randomUUID(),
+        apiVersion: 4,
+        kind: 'onnx',
+        hash,
+        info,
+      }
+      if (
+        !e.name ||
+        !e.version ||
+        e.version === '示例' ||
+        library.some((b) => b.name === e.name && b.version === e.version)
+      )
+        return toast('请填写名称并使用新的版本号')
+      save.disabled = true
+      try {
+        const list = [e, ...library]
+        await db.saveModel(list, hash, bytes)
+        library = list
+        if (save.isConnected) {
+          modal.close()
+          navigate('bots')
+          toast('模型已保存')
+        }
+      } catch (error) {
+        save.disabled = false
+        fail(error)
+      }
+    }
+  } catch (e) {
+    status.textContent = '无法参赛'
+    err.className = 'danger'
+    err.textContent = e.message
+  }
+}
+function modelText(info) {
+  return `${info.macs.toLocaleString()} 次乘加 · ${info.calls} 次决策 · ${info.actions} 种动作 · 平均特征 ${info.features?.toFixed(3) ?? '—'} ms · 平均推理 ${info.inference?.toFixed(3) ?? '—'} ms · P95 ${info.p95.toFixed(2)} ms`
+}
 async function readScript(f) {
-  if (!f || !f.name.toLowerCase().endsWith('.js') || f.size > 400000)
-    return toast('请选择不超过 10 万字符的 .js 文件')
+  if (!f || !f.name.toLowerCase().endsWith('.js') || f.size > 600000)
+    return toast('请选择不超过 15 万字符的 .js 文件')
   editor(null, await f.text(), f.name.slice(0, -3))
 }
 function editor(i, code = '', name = '') {
@@ -980,12 +1101,12 @@ function editor(i, code = '', name = '') {
   const color = old?.color || palette[library.length % palette.length]
   openModal(
     old ? '查看策略 · 另存为新版本' : '导入策略',
-    `<div class="row">${btn('file', '选择 .js 文件', 'upload', 'small')}${btn('downloadKit', '下载参赛包', 'download', 'small flat')}${btn('copyBrief', '复制短提示词', 'copy', 'small flat')}</div>
+    `<div class="row">${btn('file', '选择 .js 文件', 'upload', 'small')}${btn('downloadKit', '下载 JS 参赛包', 'download', 'small flat', 'js')}${btn('copyBrief', '复制 JS 提示词', 'copy', 'small flat', 'js')}</div>
     <div class="fields"><label>模型型号<input id="botname" maxlength="32" placeholder="默认使用文件名" value="${esc(old?.name || name.slice(0, 32))}"></label>
     <label>版本<input id="version" maxlength="14" value="${esc(old?.version === '示例' ? '1.0' : old?.version || '1.0')}"></label>
     <label>颜色<input type="color" id="color" value="${color}"></label></div>
     <textarea rows="14" id="code" spellcheck="false" aria-label="策略代码" placeholder="粘贴包含 update(state) 的 JavaScript 代码…">${esc(old?.code || code)}</textarea>
-    <p id="error" class="err"></p><div class="line mt"><small>限 10 万字符 · 每局重置 · 60 Hz</small>${btn('save', '试跑并保存', 'check', 'primary')}</div>`,
+    <p id="error" class="err"></p><div class="line mt"><small>限 15 万字符 · 每局重置 · 60 Hz</small>${btn('save', '试跑并保存', 'check', 'primary')}</div>`,
   )
 }
 async function validate(entry) {
@@ -1016,7 +1137,8 @@ async function save(el) {
     code: $('code').value,
   }
   const err = $('error')
-  if (!e.name || !e.version || !e.code.trim()) return (err.textContent = '请填写名称、版本和策略代码')
+  if (!e.name || !e.version || e.version === '示例' || !e.code.trim())
+    return (err.textContent = '请填写名称、版本和策略代码')
   if (library.some((b) => b.name === e.name && b.version === e.version))
     return (err.textContent = '这个名称和版本已存在，请更换版本号以保留原版。')
   el.disabled = true
@@ -1030,7 +1152,7 @@ async function save(el) {
     library = list
     modal.close()
     libraryPage()
-    toast(test.warning || '6 个场景通过 · ' + test.calls + ' 次决策 · 已保存')
+    toast(test.warning || '6 个场景通过 · 峰值 ' + test.peak + '/32 · 已保存')
   } catch (ex) {
     err.textContent = '试跑失败 · ' + ex.message
   } finally {
@@ -1049,7 +1171,7 @@ function safeEntries(items) {
       !version ||
       version.length > 14 ||
       typeof code !== 'string' ||
-      code.length > 100000 ||
+      code.length > 150000 ||
       typeof color !== 'string' ||
       !/^#[a-f0-9]{6}$/i.test(color)
     )
@@ -1059,10 +1181,24 @@ function safeEntries(items) {
 }
 async function importBackup(file, kind) {
   if (file.size > 150 * 1024 * 1024) throw Error('备份文件过大')
-  const data = JSON.parse(await file.text())
-  if (data.kind !== kind || !(kind === 'run' ? [1, 2, 3, scheduleVersion] : [1]).includes(data.version))
-    throw Error('请使用对应的本平台备份文件')
-  const entries = safeEntries(data.entries)
+  let data
+  try {
+    data = JSON.parse(await file.text())
+  } catch {
+    throw Error('无法读取文件，请确认是竞技场导出的 JSON 文件')
+  }
+  if (!data || typeof data !== 'object') throw Error('无效的竞技场文件')
+  const pure = kind === 'run' && data.kind === 'replay' && data.version === 1
+  const version = pure ? data.scheduleVersion : data.version
+  const physics = pure ? data.physics : version
+  if (
+    (!pure && data.kind !== kind) ||
+    !(kind === 'run' ? [1, 2, 3, 4] : [1]).includes(version) ||
+    (physics !== version && !(version === 4 && physics === 5))
+  )
+    throw Error('文件类型或比赛版本不支持')
+  const entries = pure ? parseRoster(data.entries, version) : safeEntries(data.entries)
+  if (physics !== 5 && entries.some(model)) throw Error('旧版赛事不支持 ONNX')
   if (kind === 'bots') {
     const list = library.slice()
     for (const e of entries)
@@ -1091,39 +1227,64 @@ async function importBackup(file, kind) {
     !Array.isArray(records)
   )
     throw Error('无效赛事')
-  const r = db.newRun(mode, entries, maps, seed, data.version),
+  const r = db.newRun(mode, entries, maps, seed, version, physics),
     jobs = db.runJobs(r)
   if (records.length > jobs.length) throw Error('局数超出范围')
-  const safe = records.map((v, i) => restoreRecord(jobs[i], v))
-  await db.putRun(r)
-  for (let i = 0; i < safe.length; i++) await db.commit(r, i, safe[i])
+  r.imported = pure
+  await db.importRounds(r, records, (v, i) => restoreRecord(jobs[i], v))
   runs.unshift(r)
-  historyPage()
+  if (view === 'history') historyPage()
   toast('已从指令记录恢复赛事')
 }
-function showBrief() {
+const kits = {
+  js: {
+    label: 'JS',
+    file: 'tank-arena-v5-js.zip',
+    prompt: jsPrompt.trim(),
+    rules: brief,
+    doc: 'AI.md',
+    summary: '脚本接口、QuickJS 离线运行时、示例策略与实战检查工具',
+    submit: '一个 .js 策略文件，最多 15 万字符',
+    load: () => import('../output/v5/tank-arena-v5-js.zip?url&inline'),
+  },
+  onnx: {
+    label: 'ONNX',
+    file: 'tank-arena-v5-onnx.zip',
+    prompt: onnxPrompt.trim(),
+    rules: modelSpec,
+    doc: 'ONNX.md',
+    summary: '输入样例、36 种动作、示例模型与离线格式检查工具',
+    submit: `一个内嵌权重的 .onnx 模型，最多 ${modelSizeLabel}`,
+    load: () => import('../output/v5/tank-arena-v5-onnx.zip?url&inline'),
+  },
+}
+function showBrief(kind) {
+  const kit = kits[kind]
   openModal(
-    '模型参赛包 · v4',
+    kit.label + ' 参赛包 · v5',
     `
-    <p>把同一个 ZIP 和下方这段话一起发给每个模型。收到 .js 文件后，回到策略库导入试跑。</p>
+    <p>将 ZIP 和提示词一起发给模型。请对方提交${kit.submit}。</p>
     <div class="kit-card">
-      <div><h3>tank-arena-v4.zip</h3><small>规则与接口 · 正式引擎 · 离线运行时 · 示例与测试</small></div>
-      ${btn('downloadKit', '下载 ZIP', 'download', 'primary')}
+      <div><h3>${kit.file}</h3><small>${kit.summary}</small></div>
+      ${btn('downloadKit', '下载 ZIP', 'download', 'primary', kind)}
     </div>
-    <div class="line mt"><h3>发给模型的提示词</h3>${btn('copyBrief', '复制短提示词', 'copy', 'small')}</div>
-    <textarea rows="8" readonly id="prompt">${esc(instructions.trim())}</textarea>
-    <details class="rules"><summary>查看包内完整规则和 JS 接口</summary>
-      <textarea rows="14" readonly aria-label="完整规则">${esc(brief)}</textarea>
-      <div class="actions mt">${btn('copyRules', '复制完整规则', 'copy', 'small')}${btn('downloadBrief', '下载 AI.md', 'download', 'small')}</div>
+    <div class="line mt kit-heading"><h3>${kit.label} 参赛提示词</h3>
+      <div class="actions">${btn('downloadPrompt', '下载 TXT', 'download', 'small flat', kind)}${btn('copyBrief', '复制提示词', 'copy', 'small', kind)}</div>
+    </div>
+    <textarea rows="8" readonly id="prompt" aria-label="${kit.label} 参赛提示词">${esc(kit.prompt)}</textarea>
+    <details class="rules"><summary>查看完整规则与 ${kit.label} 接口</summary>
+      <textarea rows="14" readonly aria-label="${kit.label} 规则与接口">${esc(kit.rules)}</textarea>
+      <div class="actions mt">${btn('copyRules', '复制完整规则', 'copy', 'small', kind)}${btn('downloadBrief', '下载 ' + kit.doc, 'download', 'small', kind)}</div>
     </details>
   `,
   )
 }
-async function downloadKit() {
-  const { default: url } = await import('../output/v4/tank-arena-v4.zip?url&inline')
+async function downloadKit(kind) {
+  const kit = kits[kind]
+  const { default: url } = await kit.load()
   const link = document.createElement('a')
   link.href = url
-  link.download = 'tank-arena-v4.zip'
+  link.download = kit.file
   link.click()
 }
 async function action(el) {
@@ -1135,14 +1296,25 @@ async function action(el) {
       break
     case 'setup':
       if (document.fullscreenElement) await document.exitFullscreen()
-      if (['cup', 'duel'].includes(view)) {
-        settings(view)
+      if (['cup', 'duel', 'setup-watch'].includes(view)) {
+        settings(view === 'setup-watch' ? 'watch' : view)
         window.scrollTo(0, 0)
       } else settings('watch', true)
       break
     case 'mode':
-      if (!setupState.inModal && v !== 'watch') navigate(v)
-      else settings(v, setupState.inModal, setupState.rosterList)
+      if (v === setupState.mode) break
+      const draft = {
+        rosterList: setupState.rosterList,
+        list: estimate().list,
+        maps: $('maps').value,
+        count: $('mapcount').value,
+        runmode: v === 'watch' ? 'watch' : $('runmode').value,
+      }
+      if (setupState.inModal) settings(v, true, draft.rosterList, draft)
+      else {
+        Object.assign(setupState, { draft, target: v })
+        navigate(v === 'watch' ? 'setup-watch' : v)
+      }
       break
     case 'begin':
       await begin(el)
@@ -1249,8 +1421,9 @@ async function action(el) {
       break
     case 'repeat': {
       const r = shown.run
+      if (shown.missing.length) throw Error('请先补回对应选手文件')
       settings(r.mode, true, [
-        ...r.entries,
+        ...shown.bound,
         ...library.filter((e) => !r.entries.some((b) => b.id === e.id)),
       ])
       $('setup')
@@ -1274,7 +1447,25 @@ async function action(el) {
       navigate('bots')
       break
     case 'file':
-      pickFile('.js', readScript)
+      pickFile('.js,.onnx', readEntrant)
+      break
+    case 'modelInfo': {
+      const e = library[+v]
+      openModal(
+        'ONNX 模型详情',
+        `<h3>${esc(e.name)} · ${esc(e.version)}</h3><p>obs v1 · opset ${e.info.opset} · ${(e.info.bytes / 1024).toFixed(1)} KiB</p><p>${modelText(e.info)}</p><small style="overflow-wrap:anywhere">${e.hash}</small><div class="actions mt">${btn('file', '导入新版本', 'plus', 'primary')}${btn('exportBot', '导出模型', 'download', '', v)}</div>`,
+      )
+      break
+    }
+    case 'spec':
+      openModal(
+        'ONNX 参赛规格',
+        '<textarea rows="18" readonly>' +
+          esc(modelSpec) +
+          '</textarea>' +
+          btn('file', '选择选手文件', 'upload', 'primary mt') +
+          btn('brief', 'ONNX 参赛包与提示词', 'clipboard', 'flat mt', 'onnx'),
+      )
       break
     case 'edit':
       editor(v === '' ? null : +v)
@@ -1285,7 +1476,7 @@ async function action(el) {
     case 'removeBot':
       if (confirm('从策略库删除此版本？已有比赛仍保留对应快照。')) {
         const next = library.filter((_, i) => i !== +v)
-        await db.saveBots(next)
+        await db.forgetBot(next, library[+v])
         library = next
         libraryPage()
       }
@@ -1297,11 +1488,16 @@ async function action(el) {
       break
     case 'exportBot': {
       const e = library[+v]
-      download(e.name + '-' + e.version + '.js', e.code)
+      const data = model(e) ? await db.readModel(e.hash) : e.code
+      if (!data) throw Error('此版本文件已缺失')
+      download(e.name + '-' + e.version + (model(e) ? '.onnx' : '.js'), data)
       break
     }
     case 'exportBots':
-      download('strategies.arena.json', JSON.stringify({ version: 1, kind: 'bots', entries: library }))
+      download(
+        'strategies.arena.json',
+        JSON.stringify({ version: 1, kind: 'bots', entries: library.filter((e) => !model(e)) }),
+      )
       break
     case 'importBots':
     case 'importRun':
@@ -1309,48 +1505,40 @@ async function action(el) {
       break
     case 'exportRun': {
       const { run, records } = shown
-      const header = JSON.stringify({
-        kind: 'run',
-        version: run.scheduleVersion ?? 1,
-        entries: run.entries,
-        maps: run.maps,
-        mode: run.mode,
-        seed: run.seed,
-      })
-      // Freeze the committed prefix at click time, even if simulation continues.
       const end = records.length
+      const header = JSON.stringify(await replayHeader(run))
       const parts = [header.slice(0, -1) + ',"records":[']
       let count = 0
       for await (const batch of db.recordBatches(run.id, end)) {
-        const logs = batch.records.map((r) => ({
-          log: btoa(String.fromCharCode(...r.log)),
-          errors: r.errors,
-        }))
+        const logs = batch.records.map(replayData)
         if (count) parts.push(',')
         parts.push(new Blob([JSON.stringify(logs).slice(1, -1)]))
         count += logs.length
       }
       if (count !== end) throw Error('赛事记录不完整，无法导出')
       download('arena-' + run.seed + '.arena.json', new Blob([...parts, ']}']))
-      toast('已导出，文件包含参赛策略源码')
+      toast('已导出纯回放，不包含选手源码和模型')
       break
     }
     case 'brief':
-      showBrief()
+      showBrief(v)
       break
     case 'downloadKit':
-      await downloadKit()
+      await downloadKit(v)
       break
     case 'copyRules':
-      await navigator.clipboard.writeText(brief)
+      await navigator.clipboard.writeText(kits[v].rules)
       toast('已复制完整规则')
       break
     case 'copyBrief':
-      await navigator.clipboard.writeText(instructions.trim())
-      toast('已复制短提示词，请和 ZIP 一起发送')
+      await navigator.clipboard.writeText(kits[v].prompt)
+      toast('已复制 ' + kits[v].label + ' 提示词，请和对应 ZIP 一起发送')
+      break
+    case 'downloadPrompt':
+      download(kits[v].label + '参赛提示词.txt', kits[v].prompt + '\n')
       break
     case 'downloadBrief':
-      download('AI.md', brief)
+      download(kits[v].doc, kits[v].rules)
       break
   }
 }

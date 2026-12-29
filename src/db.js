@@ -30,9 +30,23 @@ export async function saveBots(list) {
 }
 export { stats } from './stats.js'
 export function runJobs(run) {
-  return schedule(run.mode, run.entries.length, run.maps, run.seed, run.scheduleVersion ?? 1)
+  return schedule(
+    run.mode,
+    run.entries.length,
+    run.maps,
+    run.seed,
+    run.scheduleVersion ?? 1,
+    run.physics ?? 4,
+  )
 }
-export function newRun(mode, entries, maps, seed, version = scheduleVersion) {
+export function newRun(
+  mode,
+  entries,
+  maps,
+  seed,
+  version = scheduleVersion,
+  physics = version === 4 ? 5 : version,
+) {
   const jobs = schedule(mode, entries.length, maps, seed, version)
   return {
     id: crypto.randomUUID(),
@@ -42,6 +56,7 @@ export function newRun(mode, entries, maps, seed, version = scheduleVersion) {
     maps,
     seed,
     scheduleVersion: version,
+    physics,
     total: jobs.length,
     done: 0,
   }
@@ -93,8 +108,62 @@ export async function loadSummaries(id) {
   return out
 }
 export async function removeRun(id) {
-  const tx = (await db).transaction(['rounds', 'runs'], 'readwrite')
-  tx.objectStore('rounds').delete(range(id))
-  tx.objectStore('runs').delete(id)
+  const tx = (await db).transaction(['rounds', 'runs', 'bots'], 'readwrite')
+  const runs = tx.objectStore('runs'),
+    bots = tx.objectStore('bots')
+  const old = await runs.get(id)
+  await tx.objectStore('rounds').delete(range(id))
+  await runs.delete(id)
+  if (old && !old.imported && old.entries.some((e) => e.kind === 'onnx')) {
+    const list = (await bots.get(1)) ?? []
+    const retained = (await runs.getAll()).filter((r) => !r.imported).flatMap((r) => r.entries)
+    for (const e of old.entries)
+      if (e.kind === 'onnx' && ![...list, ...retained].some((b) => b.hash === e.hash))
+        await bots.delete('onnx:' + e.hash)
+  }
   await tx.done
+}
+
+// Binary assets are keyed separately from roster data and round summaries.
+// Existing stores also work when another tab has the v4 database open.
+export const readModel = async (hash) => (await db).get('bots', 'onnx:' + hash)
+export const hasModel = async (hash) => !!(await (await db).getKey('bots', 'onnx:' + hash))
+export async function saveModel(list, hash, bytes) {
+  const tx = (await db).transaction('bots', 'readwrite')
+  await tx.store.put(bytes, 'onnx:' + hash)
+  await tx.store.put(list, 1)
+  await tx.done
+}
+export async function forgetBot(list, entry) {
+  const tx = (await db).transaction(['bots', 'runs'], 'readwrite')
+  const bots = tx.objectStore('bots')
+  await bots.put(list, 1)
+  if (entry.kind === 'onnx' && !list.some((b) => b.hash === entry.hash)) {
+    const runs = await tx.objectStore('runs').getAll()
+    if (!runs.some((r) => !r.imported && r.entries.some((b) => b.hash === entry.hash)))
+      await bots.delete('onnx:' + entry.hash)
+  }
+  await tx.done
+}
+
+// Restore in bounded batches inside one transaction. Closing the page, bad
+// action logs and storage errors roll back the header and all its rounds.
+export async function importRounds(run, records, restore) {
+  const tx = (await db).transaction(['rounds', 'runs'], 'readwrite')
+  const rounds = tx.objectStore('rounds')
+  try {
+    for (let i = 0; i < records.length; i += 64) {
+      const batch = records.slice(i, i + 64).map((v, j) => restore(v, i + j))
+      await Promise.all(batch.map((r, j) => rounds.add(r, [run.id, i + j])))
+    }
+    run.done = records.length
+    await tx.objectStore('runs').add(run, run.id)
+    await tx.done
+  } catch (e) {
+    try {
+      tx.abort()
+    } catch {}
+    await tx.done.catch(() => {})
+    throw e
+  }
 }

@@ -53,6 +53,11 @@ server.on('error', async (e) => {
     try {
       const other = await fetch(origin, { redirect: 'error', signal: AbortSignal.timeout(1500) })
       if (other.headers.get('X-Arena') === 'tank-ai-arena') {
+        if ((await other.text()) !== (await readFile(root + 'index.html', 'utf8'))) {
+          console.error('端口 42761 正在运行其他版本，请先停止旧服务。')
+          process.exitCode = 1
+          return
+        }
         show()
         return
       }

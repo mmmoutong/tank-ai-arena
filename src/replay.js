@@ -20,7 +20,8 @@ export function restoreRecord(job, v) {
   const maxLength =
     4 * Math.ceil(((job.version === 4 ? arenaRules.limit : RULES.limit) * job.slots.length) / 3)
   if (typeof v.log !== 'string' || v.log.length > maxLength) throw Error('回放记录过长')
-  const log = Uint8Array.from(atob(v.log), (c) => c.charCodeAt(0))
+  let log
+  try { log = Uint8Array.from(atob(v.log), (c) => c.charCodeAt(0)) } catch { throw Error('回放动作记录损坏，导入已取消') }
   const ticks = log.length / job.slots.length
   if (
     !Number.isInteger(ticks) ||

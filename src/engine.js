@@ -1,3 +1,4 @@
+import { resetContact, resolveContacts, recordContact } from './contact.js'
 import { zoneRules, chooseSpawns, buildZones, updateZone, outside } from './zone.js'
 import { itemRules, collect, updateItems, useItem, mineIntercept, resolveMines } from './items.js'
 import { arenaScore, observeThreat, checkThreat, settlePressure } from './scoring.js'
@@ -49,7 +50,7 @@ function shuffle(a, random) {
 // Backups use the schedule version to reconstruct both maps and scoring.
 export const scheduleVersion = 4
 export const usesBalancedScoring = (version) => version >= 3
-export function schedule(mode, n, maps, seed, version = scheduleVersion) {
+export function schedule(mode, n, maps, seed, version = scheduleVersion, physics = 4) {
   if (version === 1) return legacySchedule(mode, n, maps, seed)
   if (version !== 2 && version !== 3 && version !== scheduleVersion) throw Error('不支持的赛程版本')
   const random = rng(seed)
@@ -66,6 +67,7 @@ export function schedule(mode, n, maps, seed, version = scheduleVersion) {
       duel: mode === 'duel',
       randomSpawn: true,
       ...(version >= 4 ? { version, mode } : {}),
+      ...(version === 4 && physics === 5 ? { physics: 5 } : {}),
       balancedScoring: usesBalancedScoring(version),
     })
   }
@@ -215,6 +217,7 @@ export function createGame(job, layout = layoutFor(job)) {
     job,
     walls,
     grid: nearby(walls),
+    ...(job.physics === 5 ? { histories: [] } : {}),
     tanks,
     bullets: [],
     events: [],
@@ -249,21 +252,7 @@ export function snapshot(g) {
       mines: g.mines,
       bullets: g.bullets,
       tanks: g.tanks.map(
-        ({
-          id,
-          x,
-          y,
-          angle,
-          vx,
-          vy,
-          alive,
-          item,
-          rapidUntil,
-          superReady,
-          outsideTicks,
-          cooldown,
-          ammo,
-        }) => ({
+        ({ id, x, y, angle, vx, vy, alive, item, rapidUntil, superReady, outsideTicks, cooldown, ammo }) => ({
           id,
           x,
           y,
@@ -292,6 +281,7 @@ function pushWalls(g, t) {
       y = t.y - clamp(t.y, b, d),
       sq = x * x + y * y
     if (sq < 256 && sq > 0) {
+      if (t.contact && sq < 256 - 1e-8) t.contact.blockedByWall = true
       const f = 16 / Math.sqrt(sq) - 1
       t.x += x * f
       t.y += y * f
@@ -308,6 +298,7 @@ function moveAll(g, actions) {
     const t = ts[i],
       a = actions[i]
     if (!t.alive) continue
+    if (g.histories) resetContact(t)
     t.px = t.x
     t.py = t.y
     if (!g.zone && t.cooldown) t.cooldown--
@@ -323,23 +314,25 @@ function moveAll(g, actions) {
     t.y += v * Math.sin(t.angle)
     pushWalls(g, t)
   }
-  for (let i = 0; i < ts.length; i++)
-    for (let j = i + 1; j < ts.length; j++) {
-      const a = ts[i],
-        b = ts[j],
-        dx = b.x - a.x,
-        dy = b.y - a.y
-      if (a.alive && b.alive && dx * dx + dy * dy < 26 * 26) {
-        // Both yield. Restore last legal positions below if a chain is blocked.
-        const f = (26 / Math.sqrt(dx * dx + dy * dy) - 1) * 0.5
-        a.x -= dx * f
-        a.y -= dy * f
-        b.x += dx * f
-        b.y += dy * f
-        pushWalls(g, a)
-        pushWalls(g, b)
+  if (g.histories) resolveContacts(g, pushWalls)
+  else
+    for (let i = 0; i < ts.length; i++)
+      for (let j = i + 1; j < ts.length; j++) {
+        const a = ts[i],
+          b = ts[j],
+          dx = b.x - a.x,
+          dy = b.y - a.y
+        if (a.alive && b.alive && dx * dx + dy * dy < 26 * 26) {
+          // Both yield. Restore last legal positions below if a chain is blocked.
+          const f = (26 / Math.sqrt(dx * dx + dy * dy) - 1) * 0.5
+          a.x -= dx * f
+          a.y -= dy * f
+          b.x += dx * f
+          b.y += dy * f
+          pushWalls(g, a)
+          pushWalls(g, b)
+        }
       }
-    }
   for (let pass = 0; pass < ts.length; pass++) {
     let blocked = false
     for (let i = 0; i < ts.length; i++)
@@ -360,6 +353,7 @@ function moveAll(g, actions) {
     const t = ts[i],
       a = actions[i]
     if (!t.alive) continue
+    if (g.histories) recordContact(g, t, at(g, t.x, t.y))
     t.vx = (t.x - t.px) * 60
     t.vy = (t.y - t.py) * 60
     if (a !== 255 && a % 18 >= 9 && !t.cooldown && t.ammo && (!g.zone || g.tick >= arenaRules.fireFrom)) {
@@ -434,7 +428,8 @@ function fly(g, p) {
         }
       }
     }
-    let dt = Math.min(first, remain),
+    const end = Math.min(first, remain)
+    let dt = end,
       victim = null
     for (const tank of g.tanks) {
       if (!tank.alive || (p.owner === tank.id && !p.bounces)) continue
@@ -446,7 +441,13 @@ function fly(g, p) {
         disc = v * v - 57600 * (sq - 256)
       if (disc < 0) continue
       let t = sq <= 256 ? 0 : (-v - Math.sqrt(disc)) / 57600
-      if (t >= 0 && t <= dt) {
+      if (g.job.physics === 5) {
+        // Equal *first contact*, never all hits within the same 1/60 second.
+        if (t < 0 || t > end || t > dt + 1e-10) continue
+        if (!victim || t < dt - 1e-10) victim = []
+        dt = Math.min(t, dt)
+        victim.push({ tank, time: t })
+      } else if (t >= 0 && t <= dt) {
         dt = t
         victim = tank
       }
@@ -454,10 +455,18 @@ function fly(g, p) {
     if (g.zone && g.mines.length && mineIntercept(g, p, dt)) return false
     p.x += vx * dt
     p.y += vy * dt
-    if (victim) return victim
+    if (victim)
+      return Array.isArray(victim) ? victim.filter((h) => h.time <= dt + 1e-10).map((h) => h.tank) : victim
     if (first > remain) break
     if (g.zone) {
-      g.fx.push({ tick: g.tick, x: p.x, y: p.y, owner: p.owner, super: p.super })
+      g.fx.push({
+        ...(g.job.physics === 5 ? { bullet: p.id } : {}),
+        tick: g.tick,
+        x: p.x,
+        y: p.y,
+        owner: p.owner,
+        super: p.super,
+      })
       if (!p.remaining) return false
       p.remaining--
     }
@@ -471,6 +480,10 @@ function fly(g, p) {
       p.vy -= ny * f
     }
     p.bounces++
+    if (g.job.physics === 5 && remain <= 1e-10 && p.bounces === 1) {
+      const owner = g.tanks.find((t) => t.id === p.owner)
+      if (owner?.alive && (p.x - owner.x) ** 2 + (p.y - owner.y) ** 2 <= 256) return [owner]
+    }
   }
 }
 export function step(g, actions) {
@@ -486,7 +499,9 @@ export function step(g, actions) {
     if (g.zone) observeThreat(g, p)
     const hit = fly(g, p)
     p.ttl--
-    if (hit && !dead.has(hit)) dead.set(hit, p)
+    if (hit) {
+      for (const target of Array.isArray(hit) ? hit : [hit]) if (!dead.has(target)) dead.set(target, p)
+    }
     const gone = hit !== undefined || p.ttl === 0
     if (g.zone) {
       checkThreat(g, p, gone, dead)
@@ -567,4 +582,21 @@ export function score(ts, tick, duel, balanced = true) {
       return { ...row, placement, combat, victory, points: placement + combat + victory }
     })
     .sort((a, b) => a.rank - b.rank)
+}
+
+// Public geometry only. Predict a projectile against a stationary hull, ignoring
+// other vehicles and mines. Never mutate the authoritative game or its bullets.
+export function dangerEstimator(walls) {
+  const shadow = { grid: nearby(walls), tanks: [], job: { physics: 5 }, zone: true, mines: [], fx: [] }
+  return (me, bullet) => {
+    if (Math.hypot(me.x - bullet.x, me.y - bullet.y) > 112) return 0
+    shadow.tanks[0] = me
+    shadow.fx.length = 0
+    const p = { ...bullet }
+    for (let i = 1; i <= Math.min(24, p.ttl); i++) {
+      const hit = fly(shadow, p)
+      if (hit !== undefined) return hit ? (25 - i) / 24 : 0
+    }
+    return 0
+  }
 }

@@ -1,4 +1,4 @@
-import { Bot, config } from './runtime.js'
+import { createEntrant, config } from './runtime.js'
 import { createGame, schedule, snapshot, step } from './engine.js'
 import { updateZone } from './zone.js'
 import { updateItems } from './items.js'
@@ -6,7 +6,8 @@ import { updateItems } from './items.js'
 // A real opening, followed by isolated stress fixtures. No probe is a ranked match.
 export function probe(mod, code) {
   const warnings = []
-  let calls = 0
+  let calls = 0,
+    peak = 0
   for (const [title, n, start] of [
     ['开局禁射', 2, 0],
     ['密集弹幕', 10, 120],
@@ -15,11 +16,11 @@ export function probe(mod, code) {
     ['缩圈转移', 4, 1498],
     ['非连续编号单挑', 2, 3898],
   ]) {
-    const job = schedule(n === 2 ? 'duel' : 'cup', n, 1, 9305 + start)[0]
+    const job = schedule(n === 2 ? 'duel' : 'cup', n, 1, 9305 + start, 4, 5)[0]
     if (start === 3898) job.slots = [7, 2]
     const g = createGame(job),
       me = g.tanks[0]
-    const bot = new Bot(mod, code, config(g, me))
+    const bot = createEntrant(mod, { code }, config(g, me))
     let streak = 0,
       first
     try {
@@ -67,7 +68,8 @@ export function probe(mod, code) {
         const actions = Array(n).fill(4)
         calls++
         try {
-          actions[0] = bot.call(JSON.stringify(snapshot(g)), me.cooldown, me.ammo)
+          actions[0] = bot.call(JSON.stringify(snapshot(g)), me.cooldown, me.ammo, me.collision)
+          peak = Math.max(peak, 32 - bot.budget)
           streak = 0
         } catch (e) {
           const message = title + ' · 第 ' + g.tick + ' 步 · ' + e.message
@@ -83,6 +85,7 @@ export function probe(mod, code) {
   }
   return {
     calls,
+    peak,
     warning: warnings.length ? warnings[0] + ' · 共 ' + warnings.length + ' 次可恢复错误' : '',
   }
 }
